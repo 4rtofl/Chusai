@@ -1,6 +1,9 @@
-# The reusable workflow the repositories call (see README.md and examples/chusai.yml). One job lists the pull requests
-# to look at, then one job per pull request brings the default branch into it. It skips quietly when the credentials
-# are missing, as they are for pull requests from forks.
+# The reusable workflow the repositories call (see README.md and examples/chusai.yml). It skips quietly when the
+# credentials are missing, as they are for pull requests from forks.
+#
+# On a push to the default branch, the job `select` lists the pull requests to look at, then one job per pull request
+# brings the default branch into it. A pull request event is about that one pull request, so `select` is skipped and the
+# job `resolve` decides for itself, before the checkout: every job waits for a runner of its own.
 name: Chusai
 
 on:
@@ -54,6 +57,7 @@ on:
 
 jobs:
   select:
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -89,7 +93,18 @@ jobs:
 
   resolve:
     needs: select
-    if: needs.select.outputs.targets != '[]'
+    # `!cancelled()` is there because a job whose need was skipped is skipped too, unless its `if` has a status function;
+    # with one, a failed `select` has to be ruled out here.
+    #
+    # Pull request events that cannot need Chusai take no runner: a base other than the default branch, and an edit of
+    # anything but the base. Whatever may have changed since the event (labels, closed) is read again in the job.
+    if: >-
+      !cancelled() && (
+      (needs.select.result == 'success' && needs.select.outputs.targets != '[]') ||
+      (needs.select.result == 'skipped' &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != null))
+      )
     runs-on: ubuntu-latest
     # npm ci and the verify commands run twice (on the merge and on the resolution), with Claude in between.
     timeout-minutes: 90
@@ -97,7 +112,7 @@ jobs:
       fail-fast: false
       max-parallel: ${{ inputs.max-parallel }}
       matrix:
-        pr: ${{ fromJSON(needs.select.outputs.targets) }}
+        pr: ${{ fromJSON(needs.select.outputs.targets || format('[{0}]', github.event.pull_request.number)) }}
     # A newer run for the same pull request (a push to it, or another push to the default branch) makes this one stale.
     concurrency:
       group: chusai-${{ github.repository }}-${{ matrix.pr }}
@@ -105,23 +120,48 @@ jobs:
     env:
       NODE_AUTH_TOKEN: ${{ github.token }}
     steps:
+      - id: secrets
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          FEDERATION_RULE_ID: ${{ inputs.anthropic-federation-rule-id }}
+          APP_ID: ${{ secrets.app-id }}
+          APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ] && { [ -n "$FEDERATION_RULE_ID" ] || [ -n "$ANTHROPIC_API_KEY" ]; }; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The credentials for Chusai are not available here (a pull request from a fork?); skipping."
+          fi
       - id: token
+        if: steps.secrets.outputs.ok == 'true'
         uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+      # Only for a pull request event: after a push, the job `select` has chosen this pull request already.
+      - id: select
+        if: steps.secrets.outputs.ok == 'true' && needs.select.result == 'skipped'
+        uses: 4rtofl/Chusai@main
+        with:
+          command: select
+          github-token: ${{ steps.token.outputs.token }}
+          config: ${{ inputs.config }}
+      # From here on `targets` is empty after a push, and `[]` for a pull request that is to be left alone.
+      #
       # Chusai checks out the pull request's branch itself; this only brings the history. Not the event's ref: GitHub
       # makes no refs/pull/<n>/merge for a pull request that conflicts. No credentials are left in the repository's
       # config for Claude or the pull request's code to read.
-      - uses: actions/checkout@v7
+      - if: steps.secrets.outputs.ok == 'true' && steps.select.outputs.targets != '[]'
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
           token: ${{ steps.token.outputs.token }}
-      - uses: 4rtofl/Chusai@main
+      - if: steps.secrets.outputs.ok == 'true' && steps.select.outputs.targets != '[]'
+        uses: 4rtofl/Chusai@main
         with:
           command: resolve
           pr: ${{ matrix.pr }}
