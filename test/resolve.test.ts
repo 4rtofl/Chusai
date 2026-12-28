@@ -216,6 +216,7 @@ test("5: when Chusai resolves the conflict on a later run, every change request 
   fixture.on("feat", { "b.txt": "more\n" }, "feat goes on");
   await resolveIn(fixture, github, stuck.run);
   assert.equal(github.blocking().length, 2);
+  fixture.on("feat", { "b.txt": "and on\n" }, "feat goes further");
   const quoted = github.blocking()[0]!;
   github.review("reviewer", quoted);
   github.review("other[bot]", quoted);

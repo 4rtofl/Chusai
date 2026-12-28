@@ -85,7 +85,7 @@ test("text from the pull request is not expanded as a placeholder", async () => 
     headSha: "a",
     defaultBranch: "main",
     mainSha: "b",
-    task: { kind: "conflict", files: ["x.ts"] },
+    files: ["x.ts"],
     config: DEFAULT_CONFIG,
   });
   assert.match(prompt, /「\{\{task\}\} in the title」/);

@@ -1,15 +1,16 @@
-// Brings the default branch into one pull request's branch: merges it, has Claude resolve the conflicts (or, after a
-// push to the default branch, the verify failures a clean merge brings), verifies the result itself and pushes the
-// merge commit. When it cannot vouch for the result, it pushes nothing and asks in a comment instead.
+// Brings the default branch into one pull request's branch: merges it, has Claude resolve the conflicts, verifies the
+// result itself and pushes the merge commit. When it cannot vouch for the result, it pushes nothing, and says so in a
+// comment and a review that requests changes.
 import type { ClaudeRun } from "./claude.ts";
 import { runAll, untrustedEnv, type Env } from "./commands.ts";
 import type { Config } from "./config.ts";
 import type { Git } from "./git.ts";
-import type { CheckRun, GitHubApi, IssueComment } from "./github.ts";
+import type { GitHubApi } from "./github.ts";
 import { checkLines } from "./lines.ts";
-import { buildPrompt, type Task } from "./prompt.ts";
-import { commentBody, parseMarker, type CommentState, type Report } from "./render.ts";
-import { exclusion, type Trigger } from "./select.ts";
+import { buildPrompt } from "./prompt.ts";
+import { commentBody, reviewBody, type Report } from "./render.ts";
+import { dismissRequests, lastChusaiComment, openRequests, requestChanges } from "./requests.ts";
+import { exclusion } from "./select.ts";
 
 export interface ResolveParams {
   github: GitHubApi;
@@ -18,9 +19,9 @@ export interface ResolveParams {
   env: Env;
   defaultBranch: string;
   number: number;
-  trigger: Trigger;
   dryRun: boolean;
   runUrl: string | null;
+  // The App's bot account: it signs the commits, and wrote the reviews that are Chusai's own.
   author: { name: string; email: string };
   claude: (prompt: string, commands: string[]) => Promise<ClaudeRun>;
   echo?: boolean;
@@ -30,30 +31,16 @@ export interface ResolveResult {
   report: Report | null;
   // The comment Chusai wrote, or in a dry run would have written.
   comment: string | null;
+  // The same for the review that requests changes. (A real run writes none that is there already.)
+  review: string | null;
   skipped: string | null;
 }
 
-// Green means every check run of the head finished and none failed. No check runs at all is not green: then nothing
-// says the branch passes on its own.
-export function ciIsGreen(runs: CheckRun[]): boolean {
-  if (runs.length === 0) return false;
-  return runs.every((run) => run.status === "completed" && ["success", "neutral", "skipped"].includes(run.conclusion ?? ""));
-}
-
-export function lastChusaiComment(comments: IssueComment[]): { comment: IssueComment; state: CommentState; head: string } | null {
-  for (const comment of [...comments].reverse()) {
-    if (comment.user?.type !== "Bot") continue;
-    const found = parseMarker(comment.body);
-    if (found) return { comment, state: found.state, head: found.head };
-  }
-  return null;
-}
-
 export async function resolvePull(params: ResolveParams): Promise<ResolveResult> {
-  const { github, git, config, defaultBranch, number, trigger, dryRun } = params;
+  const { github, git, config, defaultBranch, number, dryRun } = params;
   const pull = await github.pull(number);
   const excluded = exclusion(pull, github.repository, defaultBranch, config);
-  if (excluded) return { report: null, comment: null, skipped: excluded };
+  if (excluded) return { report: null, comment: null, review: null, skipped: excluded };
   if (!(await git.isClean())) throw new Error(`${git.cwd} has uncommitted changes; Chusai needs a checkout of its own`);
 
   const branch = pull.head.ref;
@@ -71,15 +58,12 @@ export async function resolvePull(params: ResolveParams): Promise<ResolveResult>
     title: pull.title,
     url: pull.html_url,
     branch,
-    trigger,
     defaultBranch,
     headSha,
     mainSha,
     outcome: "clean",
     reason: null,
     conflicted: [],
-    drift: null,
-    mergeCheck: [],
     claude: null,
     verify: [],
     commit: null,
@@ -91,45 +75,37 @@ export async function resolvePull(params: ResolveParams): Promise<ResolveResult>
   };
 
   const previous = lastChusaiComment(await github.issueComments(number));
+  const botLogin = params.author.name;
   const finish = async (): Promise<ResolveResult> => {
     await git.abortMerge();
     const body = commentBody(report, previous?.state ?? null);
-    if (body && !dryRun) {
-      if (previous) await github.updateComment(previous.comment.id, body);
-      else await github.createComment(number, body);
+    // Asked about this head before: the review repeats that comment, if it is not there yet.
+    const stuck = report.outcome === "waiting-human" ? (previous?.comment.body ?? null) : report.outcome === "needs-human" || report.outcome === "failed" ? body : null;
+    if (!dryRun) {
+      if (body) {
+        if (previous) await github.updateComment(previous.comment.id, body);
+        else await github.createComment(number, body);
+      }
+      if (stuck) await requestChanges({ github, number, botLogin, comment: stuck, previous });
+      const conflictGone = report.pushed || report.outcome === "up-to-date" || report.outcome === "clean";
+      if (conflictGone) await dismissRequests(github, number, openRequests(await github.reviews(number), botLogin), defaultBranch);
     }
-    return { report, comment: body, skipped: null };
+    return { report, comment: body, review: stuck && reviewBody(stuck), skipped: null };
   };
 
   if (await git.isAncestor(mainSha, headSha)) {
     report.outcome = "up-to-date";
     return finish();
   }
-  if (previous?.state === "needs-human" && previous.head === headSha) {
-    report.outcome = "waiting-human";
-    return finish();
-  }
 
   try {
     const { conflicted } = await git.merge(`refs/remotes/origin/${defaultBranch}`, params.author);
     report.conflicted = conflicted;
-    let task: Task;
-    if (conflicted.length > 0) {
-      task = { kind: "conflict", files: conflicted };
-    } else {
-      // A pull request event runs the repository's own CI on the merge with the default branch, which catches what a
-      // clean merge breaks. Only a push to the default branch leaves open pull requests unchecked.
-      if (trigger === "pull_request") return await finish();
-      const results = await runAll([...config.install, ...config.verify], { cwd: git.cwd, env, timeoutMs, echo });
-      report.mergeCheck = results;
-      const failure = results.find((result) => !result.ok);
-      if (!failure) return await finish();
-      report.drift = failure;
-      if (!ciIsGreen(await github.checkRuns(headSha))) {
-        report.outcome = "pr-ci-not-green";
-        return await finish();
-      }
-      task = { kind: "drift", failure };
+    // GitHub had not said in time whether it conflicts. A merge that breaks something without a conflict is for the CI.
+    if (conflicted.length === 0) return await finish();
+    if (previous?.state === "needs-human" && previous.head === headSha) {
+      report.outcome = "waiting-human";
+      return await finish();
     }
 
     const prompt = await buildPrompt({
@@ -140,10 +116,19 @@ export async function resolvePull(params: ResolveParams): Promise<ResolveResult>
       headSha,
       defaultBranch,
       mainSha,
-      task,
+      files: conflicted,
       config,
     });
-    report.claude = await params.claude(prompt, commands);
+    report.claude = await params.claude(prompt, commands).catch(
+      (error: unknown): ClaudeRun => ({
+        verdict: null,
+        error: `Claude Code を起動できませんでした: ${error instanceof Error ? error.message : String(error)}`,
+        stoppedBy: "failure",
+        costUsd: null,
+        turns: null,
+        durationMs: 0,
+      }),
+    );
     const verdict = report.claude.verdict;
     if (!verdict && report.claude.stoppedBy === "failure") {
       report.outcome = "failed";
@@ -162,7 +147,7 @@ export async function resolvePull(params: ResolveParams): Promise<ResolveResult>
       report.reason = problem;
       return await finish();
     }
-    if (conflicted.length) report.lines = await checkLines(git, conflicted);
+    report.lines = await checkLines(git, conflicted);
     const message = `Merge branch '${defaultBranch}' into ${branch}\n\n${verdict.summary}`;
     report.commit = await git.commit(message, params.author);
     report.diff = (await git.raw(["show", "--cc", "--no-color", "--format=", "HEAD"])).stdout.trim() || null;

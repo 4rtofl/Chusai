@@ -6,6 +6,8 @@ export interface PullRequest {
   title: string;
   state: string;
   draft: boolean;
+  // Whether it merges without conflicts. Null while GitHub is still working it out; not in the list of pull requests.
+  mergeable?: boolean | null;
   html_url: string;
   user: { login: string } | null;
   labels: { name: string }[];
@@ -19,10 +21,11 @@ export interface IssueComment {
   user: { login: string; type: string } | null;
 }
 
-export interface CheckRun {
-  name: string;
-  status: string;
-  conclusion: string | null;
+export interface Review {
+  id: number;
+  body: string;
+  state: string;
+  user: { login: string; type: string } | null;
 }
 
 export class GitHubError extends Error {
@@ -39,12 +42,14 @@ export interface GitHubApi {
   defaultBranch(): Promise<string>;
   pull(number: number): Promise<PullRequest>;
   openPulls(base: string): Promise<PullRequest[]>;
-  commitsBehind(head: string, base: string): Promise<number | null>;
+  branchSha(branch: string): Promise<string>;
   fileAt(file: string, ref: string): Promise<string | null>;
-  checkRuns(sha: string): Promise<CheckRun[]>;
   issueComments(number: number): Promise<IssueComment[]>;
   createComment(number: number, body: string): Promise<IssueComment>;
   updateComment(id: number, body: string): Promise<IssueComment>;
+  reviews(number: number): Promise<Review[]>;
+  requestChanges(number: number, head: string, body: string): Promise<Review>;
+  dismissReview(number: number, id: number, message: string): Promise<void>;
   botUserId(login: string): Promise<number | null>;
 }
 
@@ -101,18 +106,9 @@ export class GitHub implements GitHubApi {
     return this.#paginate(`/pulls?state=open&base=${encodeURIComponent(base)}`);
   }
 
-  // How many commits `base` has that `head` does not, or null when GitHub cannot compare them.
-  async commitsBehind(head: string, base: string): Promise<number | null> {
-    try {
-      const comparison = await this.#request<{ ahead_by: number }>(
-        "GET",
-        `/compare/${encodeURIComponent(head)}...${encodeURIComponent(base)}`,
-      );
-      return comparison.ahead_by;
-    } catch (error) {
-      if (error instanceof GitHubError && (error.status === 404 || error.status === 422)) return null;
-      throw error;
-    }
+  async branchSha(branch: string): Promise<string> {
+    const ref = await this.#request<{ object: { sha: string } }>("GET", `/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`);
+    return ref.object.sha;
   }
 
   // A file of the repository at a ref, or null when it is not there.
@@ -128,10 +124,6 @@ export class GitHub implements GitHubApi {
     }
   }
 
-  checkRuns(sha: string): Promise<CheckRun[]> {
-    return this.#paginate(`/commits/${sha}/check-runs?filter=latest`, (page) => (page as { check_runs: CheckRun[] }).check_runs);
-  }
-
   issueComments(number: number): Promise<IssueComment[]> {
     return this.#paginate(`/issues/${number}/comments`);
   }
@@ -142,6 +134,18 @@ export class GitHub implements GitHubApi {
 
   updateComment(id: number, body: string): Promise<IssueComment> {
     return this.#request("PATCH", `/issues/comments/${id}`, { body });
+  }
+
+  reviews(number: number): Promise<Review[]> {
+    return this.#paginate(`/pulls/${number}/reviews`);
+  }
+
+  requestChanges(number: number, head: string, body: string): Promise<Review> {
+    return this.#request("POST", `/pulls/${number}/reviews`, { event: "REQUEST_CHANGES", commit_id: head, body });
+  }
+
+  async dismissReview(number: number, id: number, message: string): Promise<void> {
+    await this.#request("PUT", `/pulls/${number}/reviews/${id}/dismissals`, { event: "DISMISS", message });
   }
 
   // The user ID behind an App's bot account (`chusai[bot]`), which its commits need for their noreply address.
