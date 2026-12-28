@@ -1,12 +1,13 @@
-# Copy to .github/workflows/chusai.yml in the repository whose pull requests Chusai keeps up to date with main.
+# Copy to .github/workflows/chusai.yml in the repository whose pull requests Chusai keeps free of conflicts with main.
 name: Chusai
 
 on:
-  # Every merge to main can make open pull requests conflict, or break them without a conflict.
+  # Every merge to main can make open pull requests conflict. Only those that do, and are not drafts, get a job.
   push:
     branches: [main]
   # A branch made from an old main may conflict as soon as it is opened or pushed to. `edited` is for a stacked pull
   # request, which GitHub retargets to main once the one below it is merged; other edits start no job.
+  # Drafts start none either, until `ready_for_review`.
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review, edited]
 
@@ -19,7 +20,7 @@ jobs:
   chusai:
     uses: 4rtofl/Chusai/.github/workflows/resolve.yml@main
     with:
-      # true: push and comment nothing; write what Chusai would do to the job summary.
+      # true: push, comment and review nothing; write what Chusai would do to the job summary.
       dry-run: true
       # registry-url: https://npm.pkg.github.com
       # registry-scope: "@4rtoflow"

@@ -5,7 +5,7 @@ import path from "node:path";
 import type { ClaudeRun, Verdict } from "../src/claude.ts";
 import { DEFAULT_CONFIG, type Config } from "../src/config.ts";
 import { Git } from "../src/git.ts";
-import type { CheckRun, GitHubApi, IssueComment, PullRequest } from "../src/github.ts";
+import type { GitHubApi, IssueComment, PullRequest, Review } from "../src/github.ts";
 import { resolvePull, type ResolveParams } from "../src/resolve.ts";
 
 export const REPOSITORY = "o/r";
@@ -67,11 +67,16 @@ export class Fixture {
   }
 }
 
+export const BOT = "chusai[bot]";
+
 export class FakeGitHub implements GitHubApi {
   readonly repository = REPOSITORY;
   readonly comments: IssueComment[] = [];
-  checks: CheckRun[] = [{ name: "test", status: "completed", conclusion: "success" }];
+  readonly reviewed: Review[] = [];
   labels: string[] = [];
+  draft = false;
+  // What GitHub answers about conflicts, one read after another; the last answer stays.
+  mergeable: (boolean | null)[] = [false];
   readonly fixture: Fixture;
   #next = 1;
 
@@ -84,11 +89,17 @@ export class FakeGitHub implements GitHubApi {
   }
 
   async pull(number: number): Promise<PullRequest> {
+    const mergeable = this.mergeable.length > 1 ? this.mergeable.shift()! : this.mergeable[0]!;
+    return { ...this.#listed(number), mergeable };
+  }
+
+  // The list has no `mergeable`, as GitHub's has none.
+  #listed(number: number): PullRequest {
     return {
       number,
       title: "Add a feature",
       state: "open",
-      draft: true,
+      draft: this.draft,
       html_url: `https://github.com/${REPOSITORY}/pull/${number}`,
       user: { login: "someone" },
       labels: this.labels.map((name) => ({ name })),
@@ -98,19 +109,15 @@ export class FakeGitHub implements GitHubApi {
   }
 
   async openPulls() {
-    return [await this.pull(1)];
+    return [this.#listed(1)];
   }
 
-  async commitsBehind() {
-    return 1;
+  async branchSha(branch: string) {
+    return this.fixture.remoteHead(branch);
   }
 
   async fileAt() {
     return null;
-  }
-
-  async checkRuns() {
-    return this.checks;
   }
 
   async issueComments() {
@@ -118,7 +125,7 @@ export class FakeGitHub implements GitHubApi {
   }
 
   async createComment(_number: number, body: string) {
-    const comment = { id: this.#next++, body, user: { login: "chusai[bot]", type: "Bot" } };
+    const comment = { id: this.#next++, body, user: { login: BOT, type: "Bot" } };
     this.comments.push(comment);
     return comment;
   }
@@ -130,8 +137,33 @@ export class FakeGitHub implements GitHubApi {
     return comment;
   }
 
+  async reviews() {
+    return this.reviewed;
+  }
+
+  async requestChanges(_number: number, _head: string, body: string) {
+    return this.review(BOT, body);
+  }
+
+  review(login: string, body: string) {
+    const review: Review = { id: this.#next++, body, state: "CHANGES_REQUESTED", user: { login, type: login.endsWith("[bot]") ? "Bot" : "User" } };
+    this.reviewed.push(review);
+    return review;
+  }
+
+  async dismissReview(_number: number, id: number) {
+    const review = this.reviewed.find((item) => item.id === id);
+    if (review?.state !== "CHANGES_REQUESTED") throw new Error(`review ${id} cannot be dismissed`);
+    review.state = "DISMISSED";
+  }
+
   async botUserId() {
     return 1;
+  }
+
+  // The bodies of the change requests that still block the pull request.
+  blocking(): string[] {
+    return this.reviewed.filter((review) => review.state === "CHANGES_REQUESTED").map((review) => review.body);
   }
 }
 
@@ -140,12 +172,12 @@ export function verdict(overrides: Partial<Verdict> = {}): Verdict {
 }
 
 // A stand-in for Claude: does `act` (to the working copy) and answers `answer`.
-export function fakeClaude(act: () => void, answer: Verdict | null = verdict()) {
+export function fakeClaude(act: () => void, answer: Verdict | null = verdict(), error = "Claude が判定を返しませんでした（error）") {
   const calls: string[] = [];
   const run = async (prompt: string): Promise<ClaudeRun> => {
     calls.push(prompt);
     act();
-    return { verdict: answer, error: answer ? null : "Claude が判定を返しませんでした（error）", stoppedBy: answer ? null : "failure", costUsd: 1.23, turns: 10, durationMs: 60_000 };
+    return { verdict: answer, error: answer ? null : error, stoppedBy: answer ? null : "failure", costUsd: 1.23, turns: 10, durationMs: 60_000 };
   };
   return { calls, run };
 }
@@ -165,10 +197,9 @@ export function resolveIn(
     env: process.env,
     defaultBranch: "main",
     number: 1,
-    trigger: "pull_request",
     dryRun: false,
     runUrl: null,
-    author: { name: "chusai[bot]", email: "1+chusai[bot]@users.noreply.github.com" },
+    author: { name: BOT, email: "1+chusai[bot]@users.noreply.github.com" },
     claude,
     ...overrides,
   });

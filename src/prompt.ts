@@ -1,11 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { CHECK_LINES } from "./claude.ts";
-import type { CommandResult } from "./commands.ts";
 import type { Config } from "./config.ts";
 
 const TEMPLATE = new URL("../prompts/resolve.md", import.meta.url);
-
-export type Task = { kind: "conflict"; files: string[] } | { kind: "drift"; failure: CommandResult };
 
 export interface PromptContext {
   repository: string;
@@ -15,7 +12,8 @@ export interface PromptContext {
   headSha: string;
   defaultBranch: string;
   mainSha: string;
-  task: Task;
+  // The files that conflict.
+  files: string[];
   config: Config;
 }
 
@@ -28,29 +26,15 @@ export function fenced(text: string): string {
   return `${fence}\n${text}\n${fence}`;
 }
 
-export function taskSection(task: Task, defaultBranch: string): string {
-  if (task.kind === "conflict") {
-    return [
-      "## やること",
-      "",
-      `\`${defaultBranch}\` とのマージで、次のファイルが衝突しています。解消してください。`,
-      "",
-      ...task.files.map((file) => `- ${code(file)}`),
-      "",
-      "衝突していないファイルでも、手順 4 の食い違いを見てください。",
-    ].join("\n");
-  }
+export function taskSection(files: string[], defaultBranch: string): string {
   return [
     "## やること",
     "",
-    `マージは衝突しませんでしたが、マージした結果で ${code(task.failure.command)} が落ちました。` +
-      `PR のブランチだけの CI は通っているので、\`${defaultBranch}\` の変更と PR の変更が食い違っています` +
-      `（例: \`${defaultBranch}\` で改名・削除された名前を、PR が古い名前のまま使っている）。` +
-      `PR 側を \`${defaultBranch}\` に合わせて直してください。\`${defaultBranch}\` 側の変更は戻さないでください。`,
+    `\`${defaultBranch}\` とのマージで、次のファイルが衝突しています。解消してください。`,
     "",
-    "出力の末尾:",
+    ...files.map((file) => `- ${code(file)}`),
     "",
-    fenced(task.failure.tail),
+    "衝突していないファイルでも、手順 4 の食い違いを見てください。",
   ].join("\n");
 }
 
@@ -65,7 +49,7 @@ export async function buildPrompt(context: PromptContext): Promise<string> {
     headSha: context.headSha,
     defaultBranch: context.defaultBranch,
     mainSha: context.mainSha,
-    task: taskSection(context.task, context.defaultBranch),
+    task: taskSection(context.files, context.defaultBranch),
     install: list(context.config.install),
     verify: list(context.config.verify),
     lockfile: context.config.lockfile ? code(context.config.lockfile) : "なし",

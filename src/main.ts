@@ -1,6 +1,7 @@
 // Chusai's entry point. In GitHub Actions (see action.yml) everything comes from the environment:
-//   node src/main.ts select             lists the pull requests to look at (the `targets` output)
+//   node src/main.ts select [--pr <n>]  lists the pull requests that conflict (the `targets` output)
 //   node src/main.ts resolve --pr <n>   brings the default branch into one of them
+// `--repo` names another repository than the one the workflow runs in.
 //
 // To try a resolution locally without writing to GitHub, in a clone of its own (Chusai checks out and merges there):
 //   CHUSAI_GITHUB_TOKEN=$(gh auth token) node src/main.ts resolve --repo 4rtofl/Gasho --pr 261 --workspace /tmp/gasho --dry-run
@@ -16,7 +17,7 @@ import { Git } from "./git.ts";
 import { GitHub, type GitHubApi } from "./github.ts";
 import { summaryMarkdown } from "./render.ts";
 import { resolvePull } from "./resolve.ts";
-import { selectTargets, type Trigger } from "./select.ts";
+import { selectTargets } from "./select.ts";
 
 function required(name: string, value: string | undefined): string {
   if (!value) throw new Error(`${name} is not set`);
@@ -29,9 +30,11 @@ interface Event {
   defaultBranch: string | undefined;
 }
 
-async function readEvent(env: Env): Promise<Event> {
+// What the event says about `repository`: nothing, when the workflow runs in another one.
+async function readEvent(env: Env, repository: string): Promise<Event> {
   const name = env.GITHUB_EVENT_NAME;
-  if (!env.GITHUB_EVENT_PATH) return { name, number: undefined, defaultBranch: undefined };
+  const elsewhere = repository.toLowerCase() !== env.GITHUB_REPOSITORY?.toLowerCase();
+  if (!env.GITHUB_EVENT_PATH || elsewhere) return { name, number: undefined, defaultBranch: undefined };
   const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8")) as {
     pull_request?: { number?: number };
     repository?: { default_branch?: string };
@@ -39,10 +42,13 @@ async function readEvent(env: Env): Promise<Event> {
   return { name, number: event.pull_request?.number, defaultBranch: event.repository?.default_branch };
 }
 
-function triggerOf(value: string | undefined): Trigger {
-  if (value === "push") return "push";
-  if (value === "pull_request" || value === "pull_request_target") return "pull_request";
-  throw new Error(`Chusai runs on push and pull_request events, not on "${value}"`);
+function runUrlOf(env: Env): string | null {
+  return env.GITHUB_RUN_ID && env.GITHUB_SERVER_URL ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : null;
+}
+
+// The account the App writes as, as GitHub shows it.
+function botLoginOf(env: Env): string {
+  return `${env.CHUSAI_APP_SLUG || "chusai"}[bot]`;
 }
 
 async function loadConfig(github: GitHubApi, file: string, defaultBranch: string): Promise<Config> {
@@ -60,19 +66,30 @@ async function writeSummary(env: Env, markdown: string): Promise<void> {
 }
 
 async function select(values: Record<string, string | boolean | undefined>, env: Env): Promise<void> {
-  const event = await readEvent(env);
   const repository = required("--repo or GITHUB_REPOSITORY", (values.repo as string | undefined) ?? env.GITHUB_REPOSITORY);
+  const event = await readEvent(env, repository);
   const github = new GitHub(repository, required("CHUSAI_GITHUB_TOKEN", env.CHUSAI_GITHUB_TOKEN));
-  const trigger = triggerOf((values.event as string | undefined) ?? event.name);
+  const number = values.pr ? Number(values.pr) : event.number;
+  // Without a pull request it looks at all open ones, which is for a push to the default branch (and by hand).
+  if (!number && event.name && event.name !== "push") throw new Error(`no pull request is named, and the event is "${event.name}", not a push`);
   const defaultBranch = event.defaultBranch ?? (await github.defaultBranch());
   const config = await loadConfig(github, (values.config as string | undefined) ?? env.CHUSAI_CONFIG ?? ".github/chusai.json", defaultBranch);
-  const number = values.pr ? Number(values.pr) : event.number;
-  const selection = await selectTargets({ github, config, defaultBranch, trigger, ...(number ? { number } : {}) });
-  await writeOutput(env, "targets", JSON.stringify(selection.targets.map((target) => target.number)));
+  const dryRun = values["dry-run"] === true || env.CHUSAI_DRY_RUN === "true";
+  const selection = await selectTargets({
+    github,
+    config,
+    defaultBranch,
+    botLogin: botLoginOf(env),
+    dryRun,
+    runUrl: runUrlOf(env),
+    ...(number ? { number } : {}),
+  });
+  await writeOutput(env, "targets", JSON.stringify(selection.targets));
+  await writeOutput(env, "default-branch", defaultBranch);
   const lines = [
-    `## Chusai: 調べる PR`,
+    "## Chusai: 衝突を解く PR",
     "",
-    selection.targets.length ? selection.targets.map((target) => `- #${target.number}`).join("\n") : "なし",
+    selection.targets.length ? selection.targets.map((target) => `- #${target}`).join("\n") : "なし",
   ];
   if (selection.skipped.length) {
     lines.push("", "外した PR:", "", ...selection.skipped.map((skip) => `- #${skip.number}: ${skip.reason}`));
@@ -81,24 +98,20 @@ async function select(values: Record<string, string | boolean | undefined>, env:
 }
 
 async function resolve(values: Record<string, string | boolean | undefined>, env: Env): Promise<void> {
-  const event = await readEvent(env);
   const repository = required("--repo or GITHUB_REPOSITORY", (values.repo as string | undefined) ?? env.GITHUB_REPOSITORY);
+  const event = await readEvent(env, repository);
   const token = required("CHUSAI_GITHUB_TOKEN", env.CHUSAI_GITHUB_TOKEN);
   const github = new GitHub(repository, token);
   const number = Number(required("--pr", values.pr as string | undefined));
   const inActions = env.GITHUB_ACTIONS === "true";
-  const trigger = triggerOf((values.event as string | undefined) ?? event.name ?? "pull_request");
   const dryRun = values["dry-run"] === true || env.CHUSAI_DRY_RUN === "true";
   const defaultBranch = event.defaultBranch ?? (await github.defaultBranch());
   const config = await loadConfig(github, (values.config as string | undefined) ?? env.CHUSAI_CONFIG ?? ".github/chusai.json", defaultBranch);
   const workspace = path.resolve((values.workspace as string | undefined) ?? env.GITHUB_WORKSPACE ?? ".");
   const model = (values.model as string | undefined) ?? env.CHUSAI_MODEL ?? "claude-opus-5-5";
-  const runUrl =
-    env.GITHUB_RUN_ID && env.GITHUB_SERVER_URL ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : null;
 
   // The commits are the App's: `<slug>[bot]` with the bot account's noreply address, as GitHub shows App commits.
-  const slug = env.CHUSAI_APP_SLUG || "chusai";
-  const login = `${slug}[bot]`;
+  const login = botLoginOf(env);
   const botId = inActions ? await github.botUserId(login) : null;
   const author = { name: login, email: botId ? `${botId}+${login}@users.noreply.github.com` : `${login}@users.noreply.github.com` };
 
@@ -138,9 +151,8 @@ async function resolve(values: Record<string, string | boolean | undefined>, env
     env,
     defaultBranch,
     number,
-    trigger,
     dryRun,
-    runUrl,
+    runUrl: runUrlOf(env),
     author,
     claude,
     echo: inActions,
@@ -153,6 +165,9 @@ async function resolve(values: Record<string, string | boolean | undefined>, env
   let summary = summaryMarkdown(result.report);
   if (dryRun && result.comment) {
     summary += `\n<details>\n<summary>PR に書くはずだったコメント（dry-run なので書いていません）</summary>\n\n${result.comment}\n\n</details>\n`;
+  }
+  if (dryRun && result.review) {
+    summary += `\n<details>\n<summary>PR に出すはずだった Request changes のレビュー（dry-run なので出していません）</summary>\n\n${result.review}\n\n</details>\n`;
   }
   await writeSummary(env, summary);
   await writeOutput(env, "outcome", result.report.outcome);
@@ -168,7 +183,6 @@ async function main(): Promise<void> {
     options: {
       repo: { type: "string" },
       pr: { type: "string" },
-      event: { type: "string" },
       workspace: { type: "string" },
       config: { type: "string" },
       model: { type: "string" },

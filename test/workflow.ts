@@ -1,7 +1,7 @@
 // Runs .github/workflows/resolve.yml on paper: which jobs an event starts, and which steps each of them gets to. The
 // conditions go through GitHub's own expression evaluator, the credentials check through bash, and the `select` command
 // through the function a test passes in. Every other step only counts as having run.
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,7 +28,7 @@ export interface Job {
 }
 
 export interface Workflow {
-  on: Record<string, { types?: string[]; branches?: string[] }>;
+  on: Record<string, { types?: string[]; branches?: string[]; inputs?: Record<string, { type: string; default?: unknown }> }>;
   jobs: Record<string, Job>;
 }
 
@@ -40,8 +40,12 @@ export interface Situation {
   event: string;
   payload: Record<string, unknown>;
   secrets?: Record<string, string>;
+  // What the caller passes in `with`; the rest is at its default.
+  inputs?: Record<string, unknown>;
   // The numbers the `select` command finds. A throw is a failed step.
   select: () => Promise<number[]>;
+  // The default branch `select` reads from the repository it looks at.
+  defaultBranch?: string;
 }
 
 // One job that took a runner.
@@ -53,6 +57,8 @@ export interface Ran {
   group: string | null;
   // What the `resolve` command was given, when it ran.
   resolved: number | null;
+  // The `with` of each step that ran, by the step's name.
+  given: Record<string, Record<string, string>>;
 }
 
 type Result = "success" | "failure" | "skipped";
@@ -94,14 +100,15 @@ function fill(text: string, contexts: Record<string, unknown>): string {
   return text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, expression: string) => evaluate(expression, contexts).coerceString());
 }
 
-function bash(script: string, env: Record<string, string>): { stdout: string; outputs: Record<string, string> } {
+function bash(script: string, env: Record<string, string>): { ok: boolean; stdout: string; outputs: Record<string, string> } {
   const dir = mkdtempSync(path.join(os.tmpdir(), "chusai-step-"));
   try {
     const file = path.join(dir, "output");
     writeFileSync(file, "");
-    const stdout = execFileSync("bash", ["-e", "-c", script], { env: { PATH: process.env.PATH, ...env, GITHUB_OUTPUT: file }, encoding: "utf8" });
+    const done = spawnSync("bash", ["-e", "-c", script], { env: { PATH: process.env.PATH, ...env, GITHUB_OUTPUT: file }, encoding: "utf8" });
     const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
-    return { stdout, outputs: Object.fromEntries(lines.map((line) => line.split(/=(.*)/s).slice(0, 2) as [string, string])) };
+    const outputs = Object.fromEntries(lines.map((line) => line.split(/=(.*)/s).slice(0, 2) as [string, string]));
+    return { ok: done.status === 0, stdout: done.stdout, outputs };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -115,7 +122,9 @@ export async function simulate(workflow: Workflow, situation: Situation): Promis
     repository_owner: "o",
     token: "job-token",
   };
-  const base = { github, inputs: { "max-parallel": 4 }, secrets: situation.secrets ?? CREDENTIALS };
+  const declared = Object.entries(workflow.on.workflow_call?.inputs ?? {});
+  const defaults = Object.fromEntries(declared.map(([name, input]) => [name, input.default ?? null]));
+  const base = { github, inputs: { ...defaults, ...situation.inputs }, secrets: situation.secrets ?? CREDENTIALS };
   const needs: Record<string, { result: Result; outputs: Record<string, string> }> = {};
   const ran: Ran[] = [];
 
@@ -138,6 +147,7 @@ export async function simulate(workflow: Workflow, situation: Situation): Promis
         output: "",
         group: job.concurrency ? fill(job.concurrency.group, inJob) : null,
         resolved: null,
+        given: {},
       };
       for (const step of job.steps) {
         const now = { ...inJob, steps };
@@ -146,21 +156,23 @@ export async function simulate(workflow: Workflow, situation: Situation): Promis
         let name = step.id ?? step.uses?.replace(/@.*/, "") ?? "run";
         let outputs: Record<string, string> = {};
         if (step.run) {
-          const done = bash(step.run, Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, fill(v, now)])));
+          const done = bash(step.run, Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, fill(String(v), now)])));
           one.output += done.stdout;
           outputs = done.outputs;
+          if (!done.ok) one.result = "failure";
         } else if (step.uses?.startsWith("4rtofl/Chusai@")) {
           name = given.command ?? "";
           if (name === "resolve") one.resolved = Number(given.pr);
           if (name === "select") {
             try {
-              outputs = { targets: JSON.stringify(await situation.select()) };
+              outputs = { targets: JSON.stringify(await situation.select()), "default-branch": situation.defaultBranch ?? "main" };
             } catch {
               one.result = "failure";
             }
           }
         }
         one.steps.push(name);
+        one.given[name] = given;
         if (step.id) steps[step.id] = { outputs };
       }
       if (job.outputs) {

@@ -1,25 +1,23 @@
-// What Chusai writes: one comment per pull request (rewritten on later runs) and the job summary.
+// What Chusai writes: one comment per pull request (rewritten on later runs), the review that requests changes when it
+// could not resolve the conflict, and the job summary.
 import type { ClaudeRun } from "./claude.ts";
 import type { CommandResult } from "./commands.ts";
 import { describeFindings, type FileFindings } from "./lines.ts";
 import { fenced } from "./prompt.ts";
-import type { Trigger } from "./select.ts";
 
 export type Outcome =
   // The branch already has every commit of the default branch.
   | "up-to-date"
-  // It merges without conflicts (and, after a push to the default branch, the merge passes the verify commands).
+  // It merges without conflicts.
   | "clean"
-  // The merge fails the verify commands, but so may the branch alone: its own CI is not green, so it is not Chusai's.
-  | "pr-ci-not-green"
   // The last comment already asks a person about this same head; Claude is not asked again until the branch changes.
   | "waiting-human"
   | "resolved"
   | "needs-human"
   // Someone pushed to the branch meanwhile; that push starts another run.
   | "push-rejected"
-  // Chusai's own run broke (Claude Code failed, the push was refused for another reason). Nothing is written to the
-  // pull request, the job fails, and the next run tries again.
+  // Chusai's own run broke (Claude Code failed, the push was refused for another reason). The pull request is told, the
+  // job fails, and the next run tries again.
   | "failed";
 
 export interface Report {
@@ -28,18 +26,13 @@ export interface Report {
   title: string;
   url: string;
   branch: string;
-  trigger: Trigger;
   defaultBranch: string;
   headSha: string;
   mainSha: string;
   outcome: Outcome;
-  // Why a person has to decide (needs-human), or why nothing was done.
+  // Why a person has to decide (needs-human), or what broke (failed).
   reason: string | null;
   conflicted: string[];
-  // The verify command that failed on the clean merge (a push to the default branch only).
-  drift: CommandResult | null;
-  // The install and verify commands run on the clean merge (a push to the default branch only).
-  mergeCheck: CommandResult[];
   claude: ClaudeRun | null;
   // The verify commands run on the commit that would be pushed.
   verify: CommandResult[];
@@ -53,8 +46,13 @@ export interface Report {
   runUrl: string | null;
 }
 
-export type CommentState = "resolved" | "needs-human" | "settled";
+// Chusai could not resolve the conflict: a person has to decide, or Chusai's own run broke.
+export type StuckState = "needs-human" | "failed";
+export type CommentState = "resolved" | "settled" | StuckState;
 
+const STATES: readonly string[] = ["resolved", "settled", "needs-human", "failed"] satisfies CommentState[];
+
+// Gasho.Epic's bot reads `state=needs-human` and `head` of this marker, in comments.
 const MARKER_PATTERN = /<!-- chusai state=([\w-]+) head=([0-9a-f]+) main=([0-9a-f]+) -->/;
 
 export function marker(state: CommentState, head: string, main: string): string {
@@ -65,8 +63,16 @@ export function parseMarker(body: string | undefined): { state: CommentState; he
   const match = body?.match(MARKER_PATTERN);
   if (!match) return null;
   const [, state, head, main] = match;
-  if (state !== "resolved" && state !== "needs-human" && state !== "settled") return null;
-  return { state, head: head!, main: main! };
+  if (!STATES.includes(state!)) return null;
+  return { state: state as CommentState, head: head!, main: main! };
+}
+
+// A marker of its own, so that a review is never taken for the comment.
+const REVIEW_MARKER_PATTERN = /<!-- chusai review state=(needs-human|failed) head=([0-9a-f]+) main=[0-9a-f]+ -->/;
+
+export function parseReviewMarker(body: string | undefined): { state: StuckState; head: string } | null {
+  const match = body?.match(REVIEW_MARKER_PATTERN);
+  return match ? { state: match[1] as StuckState, head: match[2]! } : null;
 }
 
 const short = (sha: string) => sha.slice(0, 7);
@@ -88,7 +94,7 @@ function cost(claude: ClaudeRun | null): string | null {
   return `Claude: ${parts.join("・")}`;
 }
 
-function footer(report: Report): string {
+function footer(report: Pick<Report, "claude" | "runUrl">): string {
   const parts = [cost(report.claude), report.runUrl ? `[実行のログ](${report.runUrl})` : null].filter(Boolean);
   return parts.length ? `<sub>${parts.join(" ・ ")}</sub>` : "";
 }
@@ -124,14 +130,11 @@ export function commentBody(report: Report, previous: CommentState | null): stri
   const main = `${code(report.defaultBranch)}（${code(short(report.mainSha))}）`;
   const verdict = report.claude?.verdict ?? null;
   if (report.outcome === "resolved" && report.pushed && report.commit) {
-    const what = report.conflicted.length
-      ? `${main} をこのブランチにマージし、衝突した ${report.conflicted.length} ファイルを解消して push しました（${code(short(report.commit))}）。`
-      : `${main} をこのブランチにマージすると ${code(report.drift?.command ?? "検証")} が落ちたので、直して push しました（${code(short(report.commit))}）。`;
     return [
       marker("resolved", report.commit, report.mainSha),
       "### Chusai: main を取り込みました",
       "",
-      what,
+      `${main} をこのブランチにマージし、衝突した ${report.conflicted.length} ファイルを解消して push しました（${code(short(report.commit))}）。`,
       "",
       ...(verdict?.summary ? ["**解消の方針**", "", verdict.summary, ""] : []),
       ...fileTable(report),
@@ -149,43 +152,79 @@ export function commentBody(report: Report, previous: CommentState | null): stri
       marker("needs-human", report.headSha, report.mainSha),
       "### Chusai: main の取り込みに判断が要ります",
       "",
-      report.conflicted.length
-        ? `${main} をこのブランチにマージすると、次のファイルが衝突します。Chusai は push していません。`
-        : `${main} をこのブランチにマージすると ${code(report.drift?.command ?? "検証")} が落ちます。Chusai は push していません。`,
+      `${main} をこのブランチにマージすると、次のファイルが衝突します。Chusai は push していません。`,
       "",
       ...report.conflicted.map((file) => `- ${code(file)}`),
-      ...(report.conflicted.length ? [""] : []),
+      "",
       ...(report.reason ? [`**push しなかった理由**: ${report.reason}`, ""] : []),
       ...(questions.length ? ["**判断してほしいこと**", "", ...questions.map((question) => `- ${question}`), ""] : []),
       ...(verdict?.summary ? ["<details>", "<summary>Claude が試した解消</summary>", "", verdict.summary, "", ...fileTable(report), "</details>", ""] : []),
-      ...failedOutput(report.verify.length ? report.verify : report.drift ? [report.drift] : []),
+      ...failedOutput(report.verify),
       `手元で ${code(report.defaultBranch)} を取り込んで解消し、push してください。このブランチに push すると、Chusai がもう一度確かめます。`,
       "",
       footer(report),
     ].join("\n");
   }
-  if ((report.outcome === "up-to-date" || report.outcome === "clean") && previous === "needs-human") {
+  if (report.outcome === "failed") {
     return [
-      marker("settled", report.headSha, report.mainSha),
-      "### Chusai: main の取り込みは済んでいます",
+      marker("failed", report.headSha, report.mainSha),
+      "### Chusai: 実行が途中で落ちたので、衝突を解いていません",
       "",
-      `${code(short(report.headSha))} で、${main} との衝突は解消されています。`,
+      `PR の中身のせいではなく、Chusai の側が落ちました。${main} をこのブランチにマージすると、次のファイルが衝突します。Chusai は push していません。`,
+      "",
+      ...report.conflicted.map((file) => `- ${code(file)}`),
+      "",
+      `**落ちたわけ**: ${failureCause(report.reason ?? "")}`,
+      "",
+      ...(report.reason ? [fenced(report.reason), ""] : []),
+      "**取れる手**",
+      "",
+      `- 手元で ${code(report.defaultBranch)} を取り込んで衝突を解き、push する`,
+      `- Chusai の次の回を待つ（${code(report.defaultBranch)} かこのブランチに push があると、もう一度試します）`,
       "",
       footer(report),
     ].join("\n");
   }
+  if ((report.outcome === "up-to-date" || report.outcome === "clean") && (previous === "needs-human" || previous === "failed")) {
+    return settledBody(report);
+  }
   return null;
+}
+
+export function settledBody(now: Pick<Report, "headSha" | "mainSha" | "defaultBranch" | "claude" | "runUrl">): string {
+  return [
+    marker("settled", now.headSha, now.mainSha),
+    `### Chusai: ${now.defaultBranch} との衝突は無くなりました`,
+    "",
+    `${code(short(now.headSha))} は、${code(now.defaultBranch)}（${code(short(now.mainSha))}）と衝突していません。`,
+    "",
+    footer(now),
+  ].join("\n");
+}
+
+// What broke, in words; the message itself is printed below it.
+function failureCause(reason: string): string {
+  if (reason.startsWith("push できませんでした")) return "PR のブランチへの push が拒否されました";
+  if (reason.startsWith("Claude Code を起動できませんでした")) return "Claude Code が起動しませんでした";
+  if (/\b429\b|上限|usage limit|credit balance/i.test(reason)) return "Claude API の利用の上限に達しました";
+  if (/API Error/i.test(reason)) return "Claude API がエラーを返しました";
+  return "Claude Code が途中で終わりました";
+}
+
+// The review says what the comment says, without the folded details.
+export function reviewBody(comment: string): string {
+  const text = comment.replace("<!-- chusai state=", "<!-- chusai review state=").replace(/<details>[\s\S]*<\/details>\n*/, "");
+  return `${text.trimEnd()}\n\n衝突が無くなると、Chusai がこのレビューを取り下げます。\n`;
 }
 
 const OUTCOME_TEXT: Record<Outcome, string> = {
   "up-to-date": "取り込み済み（何もしない）",
   clean: "衝突なし（何もしない）",
-  "pr-ci-not-green": "PR 自身の CI が通っていないので触らない",
   "waiting-human": "前回人の判断を求めたまま PR が変わっていないので、Claude を呼ばない",
   resolved: "解消した",
   "needs-human": "人の判断が要る（push しない）",
   "push-rejected": "push の前に、ほかの push でブランチが進んだ（何もしない）",
-  failed: "Chusai の実行が失敗した（push もコメントもしない。次の実行でやり直す）",
+  failed: "Chusai の実行が失敗した（push しない。次の実行でやり直す）",
 };
 
 const MAX_DIFF_CHARS = 60_000;
@@ -197,13 +236,11 @@ export function summaryMarkdown(report: Report): string {
   const lines = [
     `## #${report.number} ${report.title.replaceAll("\n", " ")}`,
     "",
-    `- 結果: **${outcome}**`,
-    `- きっかけ: ${report.trigger === "push" ? `${report.defaultBranch} への push` : "PR のイベント"}${report.dryRun ? "（dry-run）" : ""}`,
+    `- 結果: **${outcome}**${report.dryRun ? "（dry-run）" : ""}`,
     `- ブランチ: ${code(report.branch)}（${code(short(report.headSha))}） ← ${code(report.defaultBranch)}（${code(short(report.mainSha))}）`,
   ];
   if (report.reason) lines.push(`- 理由: ${report.reason}`);
   if (report.conflicted.length) lines.push(`- 衝突したファイル: ${report.conflicted.map(code).join("、")}`);
-  if (report.mergeCheck.length) lines.push(`- ${report.defaultBranch} と合わせた検証: ${verifyLine(report.mergeCheck)}`);
   if (report.verify.length) lines.push(`- 解消後の検証: ${verifyLine(report.verify)}`);
   const claudeLine = cost(report.claude);
   if (claudeLine) lines.push(`- ${claudeLine}`);
@@ -215,7 +252,7 @@ export function summaryMarkdown(report: Report): string {
     if (verdict.questions.length) lines.push("**判断してほしいこと**", "", ...verdict.questions.map((question) => `- ${question}`), "");
   }
   lines.push(...lineCheck(report));
-  lines.push(...failedOutput(report.verify.length ? report.verify : report.drift && report.outcome !== "clean" ? [report.drift] : []));
+  lines.push(...failedOutput(report.verify));
   if (report.diff) {
     const diff = report.diff.length > MAX_DIFF_CHARS ? `${report.diff.slice(0, MAX_DIFF_CHARS)}\n…（${report.diff.length - MAX_DIFF_CHARS} 文字を省略）` : report.diff;
     lines.push("<details>", "<summary>解消の差分（両方の親と違う行。<code>git show --cc</code>）</summary>", "", fenced(diff), "", "</details>", "");

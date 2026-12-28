@@ -1,17 +1,20 @@
 name: Chusai
-description: Brings the default branch into pull request branches, has Claude Code resolve what breaks, verifies the merge and pushes it.
+description: Brings the default branch into pull request branches, has Claude Code resolve the conflicts, verifies the merge and pushes it.
 inputs:
   command:
-    description: "`select` lists the pull requests to look at (output `targets`); `resolve` brings the default branch into one of them."
+    description: "`select` lists the pull requests that conflict (output `targets`); `resolve` brings the default branch into one of them."
     required: true
   pr:
-    description: The pull request number (resolve).
+    description: "The pull request number. `select` without it takes the event's pull request, or after a push all open ones."
+    default: ""
+  repository:
+    description: "The repository of the pull requests, `owner/name`. Empty means the one the workflow runs in."
     default: ""
   github-token:
-    description: The GitHub App's installation token. It reads the pull requests, pushes the merge and writes the comment.
+    description: The GitHub App's installation token. It reads the pull requests, pushes the merge, and writes the comment and the review.
     required: true
   app-slug:
-    description: The App's slug, for the author of the merge commits (`<slug>[bot]`).
+    description: The App's slug, for the author of the merge commits and of its own reviews (`<slug>[bot]`).
     default: chusai
   anthropic-api-key:
     description: Claude API key. Not needed with Workload Identity Federation.
@@ -53,6 +56,9 @@ outputs:
   targets:
     description: "select: the pull request numbers as a JSON array."
     value: ${{ steps.run.outputs.targets }}
+  default-branch:
+    description: "select: the repository's default branch."
+    value: ${{ steps.run.outputs.default-branch }}
   outcome:
     description: "resolve: what happened (resolved, needs-human, clean, up-to-date, ...)."
     value: ${{ steps.run.outputs.outcome }}
@@ -69,10 +75,12 @@ runs:
       run: |
         args=("$CHUSAI_COMMAND")
         if [ -n "$CHUSAI_PR" ]; then args+=(--pr "$CHUSAI_PR"); fi
+        if [ -n "$CHUSAI_REPOSITORY" ]; then args+=(--repo "$CHUSAI_REPOSITORY"); fi
         node "$GITHUB_ACTION_PATH/src/main.ts" "${args[@]}"
       env:
         CHUSAI_COMMAND: ${{ inputs.command }}
         CHUSAI_PR: ${{ inputs.pr }}
+        CHUSAI_REPOSITORY: ${{ inputs.repository }}
         CHUSAI_GITHUB_TOKEN: ${{ inputs.github-token }}
         CHUSAI_APP_SLUG: ${{ inputs.app-slug }}
         CHUSAI_CONFIG: ${{ inputs.config }}
