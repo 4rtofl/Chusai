@@ -1,6 +1,6 @@
-// Which pull requests a run resolves: those that conflict with the default branch and are not drafts. A push to the
-// default branch can make any open pull request conflict, so it looks at all of them; a pull request event, or a call
-// that names a pull request, only at that one.
+// Which pull requests a run resolves: those that conflict with the default branch and are not drafts. A schedule or a
+// push to the default branch looks at all open pull requests; a pull request event, or a call that names a pull request,
+// only at that one. The label chusai:run is a person asking for that pull request now, so a draft is resolved too.
 //
 // The others get nothing brought in, but when the conflict Chusai could not resolve is gone, what it left on them is
 // taken back here, with the API alone: no pull request gets a runner for it.
@@ -18,12 +18,12 @@ function outOfReach(pull: PullRequest, repository: string, defaultBranch: string
   return null;
 }
 
-// Why a pull request is left alone even if it conflicts, or null.
-export function exclusion(pull: PullRequest, repository: string, defaultBranch: string, config: Config): string | null {
+// Why a pull request is left alone even if it conflicts, or null. `asked`: somebody put the label chusai:run on it.
+export function exclusion(pull: PullRequest, repository: string, defaultBranch: string, config: Config, asked = false): string | null {
   const reason = outOfReach(pull, repository, defaultBranch);
   if (reason) return reason;
   if (pull.labels.some((label) => label.name === config.skipLabel)) return `ラベル ${config.skipLabel} が付いている`;
-  if (pull.draft) return "Draft";
+  if (pull.draft && !asked) return "Draft";
   return null;
 }
 
@@ -55,6 +55,7 @@ export async function selectTargets(params: {
   runUrl: string | null;
   // The one pull request to look at. Without it, all open ones.
   number?: number;
+  asked?: boolean;
   sleep?: (ms: number) => Promise<unknown>;
 }): Promise<Selection> {
   const { github, config, defaultBranch, botLogin, dryRun, runUrl, sleep = wait } = params;
@@ -75,7 +76,7 @@ export async function selectTargets(params: {
 
   // Null for a target, or why it is none.
   const judge = async (listed: PullRequest): Promise<string | null> => {
-    const reason = exclusion(listed, github.repository, defaultBranch, config);
+    const reason = exclusion(listed, github.repository, defaultBranch, config, params.asked);
     if (reason) {
       if (outOfReach(listed, github.repository, defaultBranch)) return reason;
       // Whether a draft conflicts matters only when there is something to take back.

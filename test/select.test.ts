@@ -49,6 +49,15 @@ test("1: a draft is not a target, after a push or a pull request event, whether 
   }
 });
 
+test("a draft somebody asked for is a target; chusai:skip still keeps it out", async () => {
+  const github = setUp();
+  github.draft = true;
+  const params = { github, config: DEFAULT_CONFIG, defaultBranch: "main", botLogin: BOT, dryRun: false, runUrl: null, number: 1, asked: true };
+  assert.deepEqual((await selectTargets(params)).targets, [1]);
+  github.labels.push("chusai:skip");
+  assert.deepEqual((await selectTargets(params)).targets, []);
+});
+
 test("2: a pull request that does not conflict is not a target", async () => {
   for (const number of BOTH) {
     const github = setUp();

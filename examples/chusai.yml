@@ -2,14 +2,16 @@
 name: Chusai
 
 on:
-  # Every merge to main can make open pull requests conflict. Only those that do, and are not drafts, get a job.
-  push:
-    branches: [main]
-  # A branch made from an old main may conflict as soon as it is opened or pushed to. `edited` is for a stacked pull
-  # request, which GitHub retargets to main once the one below it is merged; other edits start no job.
-  # Drafts start none either, until `ready_for_review`.
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, edited]
+  # Once a day, every open pull request that conflicts with main and is not a draft: after each merge instead, the same
+  # pull requests would be resolved, and paid for, several times a day. 19:07 UTC is 4:07 in Japan; GitHub delays or
+  # drops schedules most at the start of an hour.
+  schedule:
+    - cron: "7 19 * * *"
+  # The label chusai:run asks for one pull request now; other labels start no job. Not `pull_request`, whose workflows
+  # GitHub does not run while the pull request conflicts. This file is then read from main, and Chusai turns pull
+  # requests from forks away before it checks anything out.
+  pull_request_target:
+    types: [labeled]
 
 permissions:
   contents: read

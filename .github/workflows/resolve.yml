@@ -1,8 +1,8 @@
 # The reusable workflow the repositories call (see README.md and examples/chusai.yml). It skips quietly when the
 # credentials are missing, as they are for pull requests from forks.
 #
-# On a push to the default branch, the job `select` lists the pull requests that conflict with it, then one job per pull
-# request brings the default branch into it. A pull request event is about that one pull request, so `select` is skipped
+# On a schedule or a push to the default branch, the job `select` lists the pull requests that conflict with it, then one
+# job per pull request brings the default branch into it. A pull request event is about that one pull request, so `select` is skipped
 # and the job `resolve` decides for itself, before the checkout: every job waits for a runner of its own. The same goes
 # for a call that names a pull request (the inputs `repository` and `pull-request`), whatever event the caller runs on.
 name: Chusai
@@ -73,9 +73,11 @@ jobs:
     timeout-minutes: 10
     outputs:
       targets: ${{ steps.select.outputs.targets || '[]' }}
+      default-branch: ${{ steps.select.outputs.default-branch }}
     steps:
       - id: secrets
         env:
+          REPOSITORY: ${{ github.repository }}
           ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
           FEDERATION_RULE_ID: ${{ inputs.anthropic-federation-rule-id }}
           APP_ID: ${{ secrets.app-id }}
@@ -83,6 +85,8 @@ jobs:
         run: |
           if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ] && { [ -n "$FEDERATION_RULE_ID" ] || [ -n "$ANTHROPIC_API_KEY" ]; }; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
+            # Not from the event: a schedule's may not say which repository it is.
+            echo "repository=${REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::The credentials for Chusai are not available here (a pull request from a fork?); skipping."
           fi
@@ -93,7 +97,7 @@ jobs:
           app-id: ${{ secrets.app-id }}
           private-key: ${{ secrets.app-private-key }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
+          repositories: ${{ steps.secrets.outputs.repository }}
       - id: select
         if: steps.secrets.outputs.ok == 'true'
         uses: 4rtofl/Chusai@main
@@ -110,16 +114,17 @@ jobs:
     # with one, a failed `select` has to be ruled out here.
     #
     # Pull request events that cannot need Chusai take no runner: a base other than the default branch, a draft (taking it
-    # out of draft is an event too), and an edit of anything but the base. Whatever may have changed since the event
-    # (labels, closed) is read again in the job.
+    # out of draft is an event too), an edit of anything but the base, and any label but chusai:run, which asks for a
+    # draft too. Whatever may have changed since the event (labels, closed) is read again in the job.
     if: >-
       !cancelled() && (
       inputs.repository != '' || inputs.pull-request != 0 ||
       (needs.select.result == 'success' && needs.select.outputs.targets != '[]') ||
       (needs.select.result == 'skipped' &&
       github.event.pull_request.base.ref == github.event.repository.default_branch &&
-      !github.event.pull_request.draft &&
-      (github.event.action != 'edited' || github.event.changes.base.ref.from != null))
+      ((github.event.action == 'labeled' && github.event.label.name == 'chusai:run') ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != null))))
       )
     runs-on: ubuntu-latest
     # Claude, which runs npm ci and the verify commands itself, and then both once more on what it left.
@@ -175,7 +180,7 @@ jobs:
           private-key: ${{ secrets.app-private-key }}
           owner: ${{ steps.target.outputs.owner }}
           repositories: ${{ steps.target.outputs.name }}
-      # Only for a pull request event or a call that names one: after a push, the job `select` has chosen this pull request already.
+      # Only for a pull request event or a call that names one: otherwise the job `select` has chosen this pull request already.
       - id: select
         if: steps.secrets.outputs.ok == 'true' && needs.select.result == 'skipped'
         uses: 4rtofl/Chusai@main
@@ -187,7 +192,7 @@ jobs:
           app-slug: ${{ steps.token.outputs.app-slug }}
           config: ${{ inputs.config }}
           dry-run: ${{ inputs.dry-run }}
-      # From here on `targets` is empty after a push, and `[]` for a pull request that is to be left alone.
+      # From here on `targets` is empty when the job `select` ran, and `[]` for a pull request that is to be left alone.
       #
       # Chusai checks out the pull request's branch itself; this only brings the history. Not the event's ref: GitHub
       # makes no refs/pull/<n>/merge for a pull request that conflicts. No credentials are left in the repository's
@@ -196,7 +201,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ steps.select.outputs.default-branch || github.event.repository.default_branch }}
+          ref: ${{ steps.select.outputs.default-branch || needs.select.outputs.default-branch }}
           fetch-depth: 0
           persist-credentials: false
           token: ${{ steps.token.outputs.token }}

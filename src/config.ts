@@ -17,6 +17,10 @@ export interface Config {
   commandTimeoutMinutes: number;
 }
 
+// Put on a pull request, it asks for a run now. The workflow's conditions name it too, before any settings can be read,
+// so it is not one of them.
+export const RUN_LABEL = "chusai:run";
+
 export const DEFAULT_CONFIG: Config = {
   install: ["npm ci"],
   verify: ["npm run typecheck", "npm test"],

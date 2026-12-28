@@ -2,6 +2,7 @@
 // could not resolve the conflict, and the job summary.
 import type { ClaudeRun } from "./claude.ts";
 import type { CommandResult } from "./commands.ts";
+import { RUN_LABEL } from "./config.ts";
 import { describeFindings, type FileFindings } from "./lines.ts";
 import { fenced } from "./prompt.ts";
 
@@ -160,7 +161,7 @@ export function commentBody(report: Report, previous: CommentState | null): stri
       ...(questions.length ? ["**判断してほしいこと**", "", ...questions.map((question) => `- ${question}`), ""] : []),
       ...(verdict?.summary ? ["<details>", "<summary>Claude が試した解消</summary>", "", verdict.summary, "", ...fileTable(report), "</details>", ""] : []),
       ...failedOutput(report.verify),
-      `手元で ${code(report.defaultBranch)} を取り込んで解消し、push してください。このブランチに push すると、Chusai がもう一度確かめます。`,
+      `手元で ${code(report.defaultBranch)} を取り込んで解消し、push してください。そのあとラベル ${code(RUN_LABEL)} を付けると、Chusai がすぐにもう一度確かめます（付けなければ次の回に確かめます）。`,
       "",
       footer(report),
     ].join("\n");
@@ -180,7 +181,7 @@ export function commentBody(report: Report, previous: CommentState | null): stri
       "**取れる手**",
       "",
       `- 手元で ${code(report.defaultBranch)} を取り込んで衝突を解き、push する`,
-      `- Chusai の次の回を待つ（${code(report.defaultBranch)} かこのブランチに push があると、もう一度試します）`,
+      `- Chusai の次の回を待つ（ラベル ${code(RUN_LABEL)} を付けると、すぐにもう一度試します）`,
       "",
       footer(report),
     ].join("\n");

@@ -12,7 +12,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { CLAUDE_CODE_VERSION, installClaudeCode, runClaude, startIdentityTokenFile } from "./claude.ts";
 import type { Env } from "./commands.ts";
-import { configFromText, type Config } from "./config.ts";
+import { configFromText, RUN_LABEL, type Config } from "./config.ts";
 import { Git } from "./git.ts";
 import { GitHub, type GitHubApi } from "./github.ts";
 import { summaryMarkdown } from "./render.ts";
@@ -28,18 +28,23 @@ interface Event {
   name: string | undefined;
   number: number | undefined;
   defaultBranch: string | undefined;
+  // The label chusai:run was put on the pull request.
+  asked: boolean;
 }
 
 // What the event says about `repository`: nothing, when the workflow runs in another one.
 async function readEvent(env: Env, repository: string): Promise<Event> {
   const name = env.GITHUB_EVENT_NAME;
   const elsewhere = repository.toLowerCase() !== env.GITHUB_REPOSITORY?.toLowerCase();
-  if (!env.GITHUB_EVENT_PATH || elsewhere) return { name, number: undefined, defaultBranch: undefined };
+  if (!env.GITHUB_EVENT_PATH || elsewhere) return { name, number: undefined, defaultBranch: undefined, asked: false };
   const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8")) as {
+    action?: string;
+    label?: { name?: string };
     pull_request?: { number?: number };
     repository?: { default_branch?: string };
   };
-  return { name, number: event.pull_request?.number, defaultBranch: event.repository?.default_branch };
+  const asked = event.action === "labeled" && event.label?.name === RUN_LABEL;
+  return { name, number: event.pull_request?.number, defaultBranch: event.repository?.default_branch, asked };
 }
 
 function runUrlOf(env: Env): string | null {
@@ -70,11 +75,19 @@ async function select(values: Record<string, string | boolean | undefined>, env:
   const event = await readEvent(env, repository);
   const github = new GitHub(repository, required("CHUSAI_GITHUB_TOKEN", env.CHUSAI_GITHUB_TOKEN));
   const number = values.pr ? Number(values.pr) : event.number;
-  // Without a pull request it looks at all open ones, which is for a push to the default branch (and by hand).
-  if (!number && event.name && event.name !== "push") throw new Error(`no pull request is named, and the event is "${event.name}", not a push`);
+  // Without a pull request it looks at all open ones, which is for a schedule or a push to the default branch (and by hand).
+  if (!number && event.name && event.name !== "push" && event.name !== "schedule") {
+    throw new Error(`no pull request is named, and the event is "${event.name}", not a push or a schedule`);
+  }
   const defaultBranch = event.defaultBranch ?? (await github.defaultBranch());
   const config = await loadConfig(github, (values.config as string | undefined) ?? env.CHUSAI_CONFIG ?? ".github/chusai.json", defaultBranch);
   const dryRun = values["dry-run"] === true || env.CHUSAI_DRY_RUN === "true";
+  if (event.asked && number && !dryRun) {
+    // Off again at once, whatever comes of it: putting it on is what starts a run, so the next request needs it gone.
+    await github.removeLabel(number, RUN_LABEL).catch((error: unknown) => {
+      console.log(`::warning::#${number}: could not take the label ${RUN_LABEL} off: ${String(error).replaceAll("\n", " ")}`);
+    });
+  }
   const selection = await selectTargets({
     github,
     config,
@@ -82,6 +95,7 @@ async function select(values: Record<string, string | boolean | undefined>, env:
     botLogin: botLoginOf(env),
     dryRun,
     runUrl: runUrlOf(env),
+    asked: event.asked,
     ...(number ? { number } : {}),
   });
   await writeOutput(env, "targets", JSON.stringify(selection.targets));
@@ -152,6 +166,7 @@ async function resolve(values: Record<string, string | boolean | undefined>, env
     defaultBranch,
     number,
     dryRun,
+    asked: event.asked,
     runUrl: runUrlOf(env),
     author,
     claude,
