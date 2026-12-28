@@ -50,6 +50,7 @@ export interface GitHubApi {
   reviews(number: number): Promise<Review[]>;
   requestChanges(number: number, head: string, body: string): Promise<Review>;
   dismissReview(number: number, id: number, message: string): Promise<void>;
+  removeLabel(number: number, name: string): Promise<void>;
   botUserId(login: string): Promise<number | null>;
 }
 
@@ -146,6 +147,15 @@ export class GitHub implements GitHubApi {
 
   async dismissReview(number: number, id: number, message: string): Promise<void> {
     await this.#request("PUT", `/pulls/${number}/reviews/${id}/dismissals`, { event: "DISMISS", message });
+  }
+
+  async removeLabel(number: number, name: string): Promise<void> {
+    try {
+      await this.#request("DELETE", `/issues/${number}/labels/${encodeURIComponent(name)}`);
+    } catch (error) {
+      // Somebody took it off already.
+      if (!(error instanceof GitHubError && error.status === 404)) throw error;
+    }
   }
 
   // The user ID behind an App's bot account (`chusai[bot]`), which its commits need for their noreply address.

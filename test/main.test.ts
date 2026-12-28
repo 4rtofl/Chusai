@@ -161,7 +161,25 @@ test("4: the change request goes to GitHub as a review of the head that conflict
   assert.match(String(review?.body?.body), /どちら？/);
 });
 
-test("select without a pull request runs on a push only", async () => {
+test("the label chusai:run is taken off as the run it asked for starts, but not in a dry run", async () => {
+  fixture = conflicting();
+  const calls: Call[] = [];
+  const env: Record<string, string> = { ...environment(await gitHub({}, false, calls)), GITHUB_REPOSITORY: TARGET, GITHUB_EVENT_NAME: "pull_request_target" };
+  const event = { action: "labeled", label: { name: "chusai:run" }, pull_request: { number: 5 }, repository: { default_branch: "main" } };
+  writeFileSync(env.GITHUB_EVENT_PATH!, JSON.stringify(event));
+
+  await run(["select", "--dry-run"], env);
+  assert.deepEqual(calls.filter((call) => call.method !== "GET"), []);
+
+  // The server answers 404, as GitHub does when somebody took it off already.
+  const { code, output } = await run(["select"], env);
+  assert.equal(code, 0, output);
+  assert.doesNotMatch(output, /::warning::/);
+  assert.deepEqual(calls.filter((call) => call.method !== "GET").map((call) => `${call.method} ${call.url}`), [`DELETE /repos/${TARGET}/issues/5/labels/chusai%3Arun`]);
+  assert.match(readFileSync(env.GITHUB_OUTPUT!, "utf8"), /targets=\[5\]/);
+});
+
+test("select without a pull request runs on a push or a schedule only", async () => {
   fixture = conflicting();
   const env = environment(await gitHub({}, false, []));
   const { code, output } = await run(["select", "--repo", TARGET], env);

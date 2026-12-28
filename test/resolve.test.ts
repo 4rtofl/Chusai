@@ -79,6 +79,10 @@ test("4: when Claude needs a person, nothing is pushed, and the same head is not
   assert.equal(second.report?.outcome, "waiting-human");
   assert.equal(claude.calls.length, 1);
   assert.equal(github.reviewed.length, 1);
+
+  const asked = await resolveIn(fixture, github, claude.run, { asked: true });
+  assert.equal(asked.report?.outcome, "needs-human");
+  assert.equal(claude.calls.length, 2, "unless somebody asks for it");
 });
 
 test("6: when Claude Code itself fails, the pull request says so once, and the next run tries again", async () => {
