@@ -8,14 +8,18 @@ PR を並べて出すと、先に main に入った PR と衝突します。Chus
 
 | きっかけ | 見る PR |
 |---|---|
-| main への push（PR のマージ） | 開いている PR すべて |
-| PR を開いた・push した・Draft を外した・base を main に付け替えた | その PR だけ |
+| 毎朝 4 時ごろ（`schedule`） | 開いている PR すべて |
+| PR にラベル `chusai:run` を付けた | その PR だけ |
+| main への push（PR のマージ）。[examples/chusai.yml](examples/chusai.yml) では使わない | 開いている PR すべて |
+| PR を開いた・push した・Draft を外した・base を main に付け替えた。同じく使わない | その PR だけ |
 | 入力 `pull-request` を渡した呼び出し（下の「[ほかのリポジトリの PR を指して呼ぶ](#ほかのリポジトリの-pr-を指して呼ぶ)」） | 渡した PR だけ |
+
+main への push のたびに動かすと、同じ PR の衝突を 1 日に何度も解き、その回数だけ費用がかかります。そのため examples では 1 日 1 回にし、急ぐ PR だけラベル `chusai:run` で動かします。ラベルは、Chusai が動き始めると外します。もう一度動かすには、付け直します。
 
 どのきっかけでも、main と衝突している PR だけを対象にします。次の PR は対象にしません。
 
 - main と衝突していない。取り込みも検証もしない。衝突しないのに main と合わせると壊れる変更は、その PR の CI か main の CI で見つける
-- Draft
+- Draft（ラベル `chusai:run` を付けたときは、対象にする）
 - ラベル `chusai:skip` が付いている（ラベルの名前は設定で変えられる）
 - fork からの PR（App のトークンで push できず、シークレットも渡らない）
 - base が main（既定のブランチ）ではない
@@ -24,7 +28,7 @@ PR を並べて出すと、先に main に入った PR と衝突します。Chus
 
 ランナーを待つ回数を減らすため、job はきっかけで分け方を変えています。
 
-- **main への push**：job `select` が対象の PR を選び、PR ごとの job `resolve` に分かれます。
+- **毎朝の実行・main への push**：job `select` が対象の PR を選び、PR ごとの job `resolve` に分かれます。
 - **PR がきっかけ・PR を指した呼び出し**：job `resolve` の 1 つだけです。その中で、対象かどうかを GitHub から読み直して決め、対象でなければ checkout の前に成功で終わります。PR がきっかけのとき、Draft の PR、base が main でない PR、base を変えない編集（題・本文）では、job は動きません。
 
 App の秘密鍵か Claude の認証が渡らないとき（fork からの PR など）は、どちらでも notice を出して成功で終わります。
@@ -35,7 +39,7 @@ PR ごとに、次の順で進みます。
 2. 衝突を Claude Code に解かせる。
 3. Claude Code は、ファイルの編集・`git add`・読むだけの git コマンド・導入先の入れるコマンドと検証のコマンドだけを使えます。commit・push・ネットワークへの接続はできません。最後に「解消した」か「人の判断が要る」を返します。
 4. Chusai が、衝突の印が残っていないかを見てマージコミットを作り、入れるコマンドと検証のコマンドを流し直します。落ちたコマンドは 1 回だけ流し直し、2 回目に通れば通ったものとして扱います（同じコミットでも通ったり落ちたりするテストがあるため）。流し直したことはコメントに書きます。
-5. すべて通ったら、App の名前（`chusai[bot]` のような `<App の slug>[bot]`）で PR のブランチへ push し、何をしたかを PR にコメントします。force push はしません。その間に人が push していたら、push は拒否されて何もせずに終わります（人の push で Chusai がもう一度動きます）。
+5. すべて通ったら、App の名前（`chusai[bot]` のような `<App の slug>[bot]`）で PR のブランチへ push し、何をしたかを PR にコメントします。force push はしません。その間に人が push していたら、push は拒否されて何もせずに終わります（次の回か、ラベル `chusai:run` でもう一度動きます）。
 
 ### 解けなかったとき
 
@@ -43,12 +47,12 @@ push せず、PR にコメントを書き、Request changes のレビューを�
 
 | 何が起きたか | コメントの印 | 次の回 |
 |---|---|---|
-| Claude Code が決められなかった・費用や時間の上限まで解消し終わらなかった・検証が通らなかった | `chusai state=needs-human` | PR のブランチが変わるまで、Claude Code を呼ばない（main への push のたびに、同じ衝突で費用がかからないように） |
+| Claude Code が決められなかった・費用や時間の上限まで解消し終わらなかった・検証が通らなかった | `chusai state=needs-human` | PR のブランチが変わるか、ラベル `chusai:run` を付けるまで、Claude Code を呼ばない（同じ衝突で何度も費用がかからないように） |
 | Chusai の側が落ちた（Claude API のエラーや利用の上限、Claude Code が起動しない、push が権限などで拒否された） | `chusai state=failed` | もう一度試す。job は失敗にする |
 
 - レビューには、衝突したファイルと、判断してほしい点か落ちたわけを書きます。同じ head に同じ種類のレビューは 1 回しか出しません。人が取り下げたあとも同じです（衝突がいったん無くなり、同じ head でまた衝突したときは、出し直します）。
 - 衝突が無くなったら（人が直した、main が変わった、次の回で Chusai が解けた）、Chusai は自分のレビューを取り下げ、コメントを「衝突は無くなりました」に書き換えます。ほかの人や bot のレビューには触りません。push では変更依頼が外れないためです。
-- 取り下げは、Draft の PR と `chusai:skip` の付いた PR でも行います。対象を選ぶときに API だけで行うので、PR ごとの job は増えません。Draft の PR では、次の main への push か、Draft を外したときになります。
+- 取り下げは、Draft の PR と `chusai:skip` の付いた PR でも行います。対象を選ぶときに API だけで行うので、PR ごとの job は増えません。人が衝突を直したあとすぐに取り下げるには、ラベル `chusai:run` を付けます。付けなければ、次の朝の実行で取り下げます。
 
 PR へのコメントは 1 件だけで、次の実行で書き換えます。
 
@@ -92,7 +96,7 @@ Workload Identity Federation（WIF）を使います。GitHub Actions が発行�
 **Claude Console で（組織の admin が 1 回）**
 
 1. Settings → Workload identity → **Connect workload** → **GitHub Actions** を選ぶ（uiux-auto-reviewer の発行元とサービスアカウントがあれば、それを使える）。
-2. Chusai 用のルールを作る。uiux-auto-reviewer のルールは `event_name: pull_request` に絞ってあり、main への push で動く Chusai には使えません。
+2. Chusai 用のルールを作る。uiux-auto-reviewer のルールは `event_name: pull_request` に絞ってあり、`schedule` と `pull_request_target` で動く Chusai には使えません。
 
    | 項目 | 値 |
    |---|---|
@@ -102,7 +106,7 @@ Workload Identity Federation（WIF）を使います。GitHub Actions が発行�
    | `oauth_scope` | `workspace:developer` |
    | `token_lifetime_seconds` | `600` |
 
-   `job_workflow_ref` で、このリポジトリの再利用ワークフローから動くジョブだけに絞ります。`event_name` は push と pull_request の両方なので指定しません。
+   `job_workflow_ref` で、このリポジトリの再利用ワークフローから動くジョブだけに絞ります。`event_name` は `schedule` と `pull_request_target` の両方なので指定しません。
 3. ワークスペースに月の利用上限を設定する（下の「費用」）。
 4. ルール ID（`fdrl_...`）を控える。組織 ID・サービスアカウント ID・ワークスペース ID は uiux-auto-reviewer と同じ値を使えます。
 
@@ -129,11 +133,12 @@ WIF を使わないなら、`CHUSAI_ANTHROPIC_FEDERATION_RULE_ID` を登録せ�
 2. 「設定」で個人トークン（`sgu_…`）を発行する。sigw は、この個人トークンの持ち主が使ったものとして記録する
 3. シークレット `CHUSAI_ANTHROPIC_API_KEY` に `sgk_….sgu_…`（2 つを `.` でつないだ文字列）を入れ、呼び出し用のワークフローで `anthropic-base-url: https://si.sigw.4rtofl.org/anthropic` を渡す。WIF の Variables（`CHUSAI_ANTHROPIC_FEDERATION_RULE_ID`）は登録しない
 
-API キーは Claude Code にだけ渡し、Chusai が流す入れるコマンドと検証のコマンドには渡しません。ただし、Claude Code が流すコマンド（PR のテストなど）からは読めます。fork からの PR は扱わないので、読めるのはリポジトリに書き込める人のコードだけです。
+API キーは Claude Code にだけ渡し、Chusai が流す入れるコマンドと検証のコマンドには渡しません。ただし、Claude Code が流すコマンド（PR のテストなど）からは読めます。fork からの PR は、ラベル `chusai:run`（シークレットが渡る `pull_request_target` で動く）を付けても checkout の前に外すので、読めるのはリポジトリに書き込める人のコードだけです。
 
 ### 4. 導入するリポジトリに置くもの
 
 - `.github/workflows/chusai.yml`：[examples/chusai.yml](examples/chusai.yml) をコピーします。最初は `dry-run: true` のままにし、job summary で何をするはずだったかを読んでから外します。
+- ラベル `chusai:run`：`gh label create chusai:run --description "main との衝突を Chusai がすぐに解く"` で作ります。
 - `.github/chusai.json`（任意）：入れるコマンドと検証のコマンドです（下記）。無ければ既定値を使います。
 
 `npm ci` に GitHub Packages が要るリポジトリ（GashoPlugins）は、`permissions` に `packages: read` を足し、`registry-url: https://npm.pkg.github.com` と `registry-scope: "@4rtoflow"` を渡します。
@@ -191,9 +196,9 @@ jobs:
 
 - **承認が外れる。** main のルールセットで `dismiss_stale_reviews_on_push` が有効なら、Chusai の push で承認が外れ、もう一度承認が要ります。
 - **手元のブランチの push が拒否される。** Chusai が push したあと、手元で取り込まずに push すると拒否されます。`git pull` で取り込んでから push してください。force push で Chusai の commit を消さないでください。
-- **PR のワークフローが走り直す。** Chusai の push で、CI や uiux-auto-reviewer が走ります。Chusai 自身ももう一度動きますが、衝突していないので何もせずに終わります。
-- **main への push のたびに、衝突している PR の数だけジョブが走る。** 同時に 4 本までです（`max-parallel` で変えられる）。衝突している PR が無ければ、選ぶジョブの 1 つだけで終わります。
-- **変更依頼がマージを止める。** 解けなかった PR には、Chusai の Request changes が付きます。衝突を解いて push すると、次の回で Chusai が取り下げます。
+- **PR のワークフローが走り直す。** Chusai の push で、CI や uiux-auto-reviewer が走ります。
+- **毎朝、衝突している PR の数だけジョブが走る。** 同時に 4 本までです（`max-parallel` で変えられる）。衝突している PR が無ければ、選ぶジョブの 1 つだけで終わります。
+- **変更依頼がマージを止める。** 解けなかった PR には、Chusai の Request changes が付きます。衝突を解いて push したあと、ラベル `chusai:run` を付けるとすぐに、付けなければ次の朝の実行で、Chusai が取り下げます。
 
 ## 費用
 

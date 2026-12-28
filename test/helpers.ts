@@ -157,6 +157,10 @@ export class FakeGitHub implements GitHubApi {
     review.state = "DISMISSED";
   }
 
+  async removeLabel(_number: number, name: string) {
+    this.labels = this.labels.filter((label) => label !== name);
+  }
+
   async botUserId() {
     return 1;
   }

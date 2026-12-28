@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { claudeAuthEnv, processEnv, untrustedEnv, type Env } from "./commands.ts";
 
-export const CLAUDE_CODE_VERSION = "2.1.332";
+export const CLAUDE_CODE_VERSION = "2.1.358";
 const AUDIENCE = "https://api.anthropic.com";
 // GitHub's OIDC tokens live about 5 minutes and each is exchanged once; Claude Code reads the file again whenever it
 // renews its access token, so the file is rewritten more often than the token expires.

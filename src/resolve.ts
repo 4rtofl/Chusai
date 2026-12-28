@@ -20,6 +20,8 @@ export interface ResolveParams {
   defaultBranch: string;
   number: number;
   dryRun: boolean;
+  // Somebody put the label chusai:run on it.
+  asked?: boolean;
   runUrl: string | null;
   // The App's bot account: it signs the commits, and wrote the reviews that are Chusai's own.
   author: { name: string; email: string };
@@ -39,7 +41,7 @@ export interface ResolveResult {
 export async function resolvePull(params: ResolveParams): Promise<ResolveResult> {
   const { github, git, config, defaultBranch, number, dryRun } = params;
   const pull = await github.pull(number);
-  const excluded = exclusion(pull, github.repository, defaultBranch, config);
+  const excluded = exclusion(pull, github.repository, defaultBranch, config, params.asked);
   if (excluded) return { report: null, comment: null, review: null, skipped: excluded };
   if (!(await git.isClean())) throw new Error(`${git.cwd} has uncommitted changes; Chusai needs a checkout of its own`);
 
@@ -103,7 +105,7 @@ export async function resolvePull(params: ResolveParams): Promise<ResolveResult>
     report.conflicted = conflicted;
     // GitHub had not said in time whether it conflicts. A merge that breaks something without a conflict is for the CI.
     if (conflicted.length === 0) return await finish();
-    if (previous?.state === "needs-human" && previous.head === headSha) {
+    if (previous?.state === "needs-human" && previous.head === headSha && !params.asked) {
       report.outcome = "waiting-human";
       return await finish();
     }

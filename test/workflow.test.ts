@@ -96,7 +96,6 @@ test("retargeting a pull request to the default branch starts the job", async ()
   const changes = { base: { ref: { from: "feat-6" }, sha: { from: "s" } } };
   const ran = await simulate(workflow, onPull("edited", pull(7), { changes }));
   assert.deepEqual(ran.map((job) => job.resolved), [7]);
-  assert.ok(readWorkflow("examples/chusai.yml").on.pull_request?.types?.includes("edited"), "the example listens to edited");
 });
 
 test("a pull request whose base is not the default branch starts no job", async () => {
@@ -131,6 +130,37 @@ test("8: a push to the default branch selects the open pull requests and resolve
   assert.equal(strategy?.["max-parallel"], "${{ inputs.max-parallel }}");
   assert.equal(strategy?.["fail-fast"], false);
   assert.equal(concurrency?.["cancel-in-progress"], true);
+});
+
+test("a schedule does what a push does, though its event does not say which repository it is", async () => {
+  const pulls = [pull(7), pull(10, { draft: true }), pull(11, { mergeable: true })];
+  const ran = await simulate(workflow, { event: "schedule", payload: { schedule: "7 19 * * *", repository: undefined }, select: selecting(pulls) });
+  assert.deepEqual(ran.map((job) => job.name), ["select", "resolve (7)"]);
+  assert.equal(ran[0]?.given.token?.repositories, "r");
+  assert.equal(ran[1]?.given.token?.repositories, "r");
+  assert.equal(ran[1]?.given[CHECKOUT]?.ref, "main");
+  assert.equal(ran[1]?.resolved, 7);
+});
+
+function onLabel(name: string, now: PullRequest): Situation {
+  const { payload } = onPull("labeled", now);
+  return { event: "pull_request_target", payload: { ...payload, label: { name } }, select: async () => [now.number] };
+}
+
+test("the label chusai:run starts the job, for a draft too; another label starts none", async () => {
+  for (const draft of [false, true]) {
+    const ran = await simulate(workflow, onLabel("chusai:run", pull(7, { draft })));
+    assert.deepEqual(ran.map((job) => job.resolved), [7]);
+    assert.deepEqual(await simulate(workflow, onLabel("bug", pull(7, { draft }))), []);
+  }
+  const stacked = pull(7, { base: { sha: "s", ref: "feat-6" } });
+  assert.deepEqual(await simulate(workflow, onLabel("chusai:run", stacked)), []);
+});
+
+test("the example listens to the label with the event that GitHub sends for a pull request that conflicts", () => {
+  const { on } = readWorkflow("examples/chusai.yml");
+  assert.deepEqual(Object.keys(on), ["schedule", "pull_request_target"]);
+  assert.deepEqual(on.pull_request_target?.types, ["labeled"]);
 });
 
 test("1: an event on a draft starts no job; taking it out of draft does", async () => {
