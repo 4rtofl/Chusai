@@ -3,8 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { claudeArgs, parseVerdict, startIdentityTokenFile } from "../src/claude.ts";
-import { claudeAuthEnv, runAll, untrustedEnv } from "../src/commands.ts";
+import { claudeArgs, parseVerdict, runClaudeWithKeys, shouldRetryWithAnotherKey, startIdentityTokenFile, type ClaudeRun } from "../src/claude.ts";
+import { anthropicApiKeys, claudeAuthEnv, runAll, shuffleApiKeys, untrustedEnv } from "../src/commands.ts";
 import { DEFAULT_CONFIG, parseConfig } from "../src/config.ts";
 import { buildPrompt } from "../src/prompt.ts";
 
@@ -25,7 +25,11 @@ test("the pull request's commands get no GitHub or Claude credentials; Claude Co
     CHUSAI_GITHUB_TOKEN: "t",
     GH_TOKEN: "t",
     ACTIONS_ID_TOKEN_REQUEST_TOKEN: "t",
+    SECRETS_JSON: '{"OTHER":"x"}',
     ANTHROPIC_API_KEY: "sgk_a.sgu_b",
+    ANTHROPIC_API_KEY_1: "sgk_1.sgu_1",
+    ANTHROPIC_API_KEY_2: "sgk_2.sgu_2",
+    CHUSAI_ANTHROPIC_API_KEY_EXTRA: "sgk_e.sgu_e",
     ANTHROPIC_BASE_URL: "https://si.sigw.4rtofl.org/anthropic",
     ANTHROPIC_FEDERATION_RULE_ID: "",
     NODE_AUTH_TOKEN: "read-packages",
@@ -33,6 +37,91 @@ test("the pull request's commands get no GitHub or Claude credentials; Claude Co
   };
   assert.deepEqual(untrustedEnv(given), { NODE_AUTH_TOKEN: "read-packages", PATH: "/bin" });
   assert.deepEqual(claudeAuthEnv(given), { ANTHROPIC_API_KEY: "sgk_a.sgu_b", ANTHROPIC_BASE_URL: "https://si.sigw.4rtofl.org/anthropic" });
+});
+
+test("multiple API keys are collected from ANTHROPIC_API_KEY and ANTHROPIC_API_KEY_*, deduplicated, and shuffled", () => {
+  const keys = anthropicApiKeys({
+    ANTHROPIC_API_KEY_B: " sgk_b.sgu_b ",
+    ANTHROPIC_API_KEY: "sgk_a.sgu_a",
+    ANTHROPIC_API_KEY_A: "sgk_a.sgu_a",
+    ANTHROPIC_API_KEY_EMPTY: "   ",
+    ANTHROPIC_API_KEY_C: "sgk_c.sgu_c",
+    OTHER_KEY: "ignored",
+  });
+  assert.deepEqual(keys, [
+    { name: "ANTHROPIC_API_KEY", value: "sgk_a.sgu_a" },
+    { name: "ANTHROPIC_API_KEY_B", value: "sgk_b.sgu_b" },
+    { name: "ANTHROPIC_API_KEY_C", value: "sgk_c.sgu_c" },
+  ]);
+  // Always picking index 0 rotates the array predictably under Fisher-Yates.
+  assert.deepEqual(
+    shuffleApiKeys(keys, () => 0).map((key) => key.name),
+    ["ANTHROPIC_API_KEY_B", "ANTHROPIC_API_KEY_C", "ANTHROPIC_API_KEY"],
+  );
+});
+
+test("runClaudeWithKeys retries with remaining keys on API/quota failures, resets before retry, and stops on non-key failures", async () => {
+  const keys = [
+    { name: "ANTHROPIC_API_KEY_1", value: "k1" },
+    { name: "ANTHROPIC_API_KEY_2", value: "k2" },
+    { name: "ANTHROPIC_API_KEY_3", value: "k3" },
+  ];
+  const tried: string[] = [];
+  let resets = 0;
+  const logs: string[] = [];
+  const ok = await runClaudeWithKeys({
+    keys,
+    log: (line) => logs.push(line),
+    reset: async () => {
+      resets++;
+    },
+    run: async (key): Promise<ClaudeRun> => {
+      tried.push(key?.name ?? "none");
+      if (key?.name === "ANTHROPIC_API_KEY_1") {
+        return {
+          verdict: null,
+          error: "Claude が判定を返しませんでした（success: API Error: Request rejected (429) · [sigw] sigw キーの今月の上限額に達しました）",
+          stoppedBy: "failure",
+          costUsd: 0.1,
+          turns: 1,
+          durationMs: 1000,
+        };
+      }
+      return {
+        verdict: { outcome: "resolved", summary: "ok", files: [], questions: [] },
+        error: null,
+        stoppedBy: null,
+        costUsd: 0.25,
+        turns: 3,
+        durationMs: 2000,
+      };
+    },
+  });
+  assert.deepEqual(tried, ["ANTHROPIC_API_KEY_1", "ANTHROPIC_API_KEY_2"]);
+  assert.equal(resets, 1);
+  assert.equal(ok.verdict?.outcome, "resolved");
+  assert.equal(ok.costUsd, 0.35);
+  assert.equal(ok.turns, 4);
+  assert.equal(ok.durationMs, 3000);
+  // Logs show key names, never key values.
+  assert.ok(logs.every((line) => !line.includes("k1") && !line.includes("k2")));
+
+  // Budget/timeout limits and launch failures do not retry another key.
+  assert.equal(shouldRetryWithAnotherKey({ verdict: null, error: "上限に達しました", stoppedBy: "limit", costUsd: null, turns: null, durationMs: 0 }), false);
+  assert.equal(
+    shouldRetryWithAnotherKey({ verdict: null, error: "Claude Code を起動できませんでした: ENOENT", stoppedBy: "failure", costUsd: null, turns: null, durationMs: 0 }),
+    false,
+  );
+  const limitTried: string[] = [];
+  await runClaudeWithKeys({
+    keys,
+    log: () => {},
+    run: async (key) => {
+      limitTried.push(key?.name ?? "none");
+      return { verdict: null, error: "費用の上限に達しました", stoppedBy: "limit", costUsd: 5, turns: 10, durationMs: 100 };
+    },
+  });
+  assert.deepEqual(limitTried, ["ANTHROPIC_API_KEY_1"]);
 });
 
 test("a command that fails once and then passes counts as passed; one that keeps failing does not", async () => {

@@ -10,8 +10,8 @@ import { appendFile, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { CLAUDE_CODE_VERSION, installClaudeCode, runClaude, startIdentityTokenFile } from "./claude.ts";
-import type { Env } from "./commands.ts";
+import { CLAUDE_CODE_VERSION, installClaudeCode, runClaude, runClaudeWithKeys, startIdentityTokenFile } from "./claude.ts";
+import { anthropicApiKeys, shuffleApiKeys, type Env } from "./commands.ts";
 import { configFromText, RUN_LABEL, type Config } from "./config.ts";
 import { Git } from "./git.ts";
 import { GitHub, type GitHubApi } from "./github.ts";
@@ -130,7 +130,7 @@ async function resolve(values: Record<string, string | boolean | undefined>, env
   const author = { name: login, email: botId ? `${botId}+${login}@users.noreply.github.com` : `${login}@users.noreply.github.com` };
 
   let executable = (values.claude as string | undefined) ?? env.CHUSAI_CLAUDE;
-  const claude = async (prompt: string, commands: string[]) => {
+  const claude = async (prompt: string, commands: string[], reset: () => Promise<void>) => {
     executable ??= inActions ? await installClaudeCode(env.CHUSAI_CLAUDE_CODE_VERSION || CLAUDE_CODE_VERSION, env) : "claude";
     let extraEnv: Env = {};
     let stop = async () => {};
@@ -140,18 +140,31 @@ async function resolve(values: Record<string, string | boolean | undefined>, env
       extraEnv = identity.env;
       stop = identity.stop;
     }
+    const keys = env.ANTHROPIC_FEDERATION_RULE_ID ? [] : shuffleApiKeys(anthropicApiKeys(env));
+    if (inActions) {
+      for (const key of keys) {
+        for (const line of key.value.split(/\r?\n/)) {
+          if (line) console.log(`::add-mask::${line}`);
+        }
+      }
+    }
     try {
-      return await runClaude({
-        executable,
-        cwd: workspace,
-        prompt,
-        model,
-        maxBudgetUsd: config.maxBudgetUsd,
-        timeoutMs: config.claudeTimeoutMinutes * 60_000,
-        commands,
-        // With federation configured, a leftover API key would take precedence over it in Claude Code.
-        env: env.ANTHROPIC_FEDERATION_RULE_ID ? { ...env, ANTHROPIC_API_KEY: undefined } : env,
-        extraEnv,
+      return await runClaudeWithKeys({
+        keys,
+        reset,
+        run: (key) =>
+          runClaude({
+            executable: executable!,
+            cwd: workspace,
+            prompt,
+            model,
+            maxBudgetUsd: config.maxBudgetUsd,
+            timeoutMs: config.claudeTimeoutMinutes * 60_000,
+            commands,
+            // With federation configured, a leftover API key would take precedence over it in Claude Code.
+            env: env.ANTHROPIC_FEDERATION_RULE_ID ? { ...env, ANTHROPIC_API_KEY: undefined } : key ? { ...env, ANTHROPIC_API_KEY: key.value } : env,
+            extraEnv,
+          }),
       });
     } finally {
       await stop();

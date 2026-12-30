@@ -26,13 +26,15 @@ jobs:
       dry-run: true
       # registry-url: https://npm.pkg.github.com
       # registry-scope: "@4rtoflow"
-      # Through sigw instead of Workload Identity Federation: set this, put `sgk_….sgu_…` in the secret
-      # CHUSAI_ANTHROPIC_API_KEY, and leave the federation variables unset.
+      # Through sigw instead of Workload Identity Federation: set this, put `sgk_….sgu_…` in CHUSAI_ANTHROPIC_API_KEY
+      # (or CHUSAI_ANTHROPIC_API_KEY_<NAME> with `secrets: inherit` below to rotate across multiple keys randomly),
+      # and leave the federation variables unset.
       # anthropic-base-url: https://si.sigw.4rtofl.org/anthropic
       anthropic-federation-rule-id: ${{ vars.CHUSAI_ANTHROPIC_FEDERATION_RULE_ID }}
       anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
       anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
       anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+    # Use `secrets: inherit` instead when registering multiple CHUSAI_ANTHROPIC_API_KEY_* secrets.
     secrets:
       # Only without Workload Identity Federation; leave the secret unset otherwise.
       anthropic-api-key: ${{ secrets.CHUSAI_ANTHROPIC_API_KEY }}

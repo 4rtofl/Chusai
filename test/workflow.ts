@@ -59,6 +59,8 @@ export interface Ran {
   resolved: number | null;
   // The `with` of each step that ran, by the step's name.
   given: Record<string, Record<string, string>>;
+  // Variables exported via GITHUB_ENV during the job.
+  env: Record<string, string>;
 }
 
 type Result = "success" | "failure" | "skipped";
@@ -100,15 +102,41 @@ function fill(text: string, contexts: Record<string, unknown>): string {
   return text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, expression: string) => evaluate(expression, contexts).coerceString());
 }
 
-function bash(script: string, env: Record<string, string>): { ok: boolean; stdout: string; outputs: Record<string, string> } {
+function parseGithubEnv(text: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line) continue;
+    const heredoc = /^([^=]+)<<(.+)$/.exec(line);
+    if (heredoc) {
+      const [, name, delim] = heredoc;
+      const body: string[] = [];
+      for (i++; i < lines.length && lines[i] !== delim; i++) body.push(lines[i]!);
+      result[name!] = body.join("\n");
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq > 0) result[line.slice(0, eq)] = line.slice(eq + 1);
+  }
+  return result;
+}
+
+function bash(script: string, env: Record<string, string>): { ok: boolean; stdout: string; outputs: Record<string, string>; exported: Record<string, string> } {
   const dir = mkdtempSync(path.join(os.tmpdir(), "chusai-step-"));
   try {
-    const file = path.join(dir, "output");
-    writeFileSync(file, "");
-    const done = spawnSync("bash", ["-e", "-c", script], { env: { PATH: process.env.PATH, ...env, GITHUB_OUTPUT: file }, encoding: "utf8" });
-    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    const outputFile = path.join(dir, "output");
+    const envFile = path.join(dir, "env");
+    writeFileSync(outputFile, "");
+    writeFileSync(envFile, "");
+    const done = spawnSync("bash", ["-e", "-c", script], {
+      env: { PATH: process.env.PATH, ...env, GITHUB_OUTPUT: outputFile, GITHUB_ENV: envFile },
+      encoding: "utf8",
+    });
+    const lines = readFileSync(outputFile, "utf8").split("\n").filter(Boolean);
     const outputs = Object.fromEntries(lines.map((line) => line.split(/=(.*)/s).slice(0, 2) as [string, string]));
-    return { ok: done.status === 0, stdout: done.stdout, outputs };
+    const exported = parseGithubEnv(readFileSync(envFile, "utf8"));
+    return { ok: done.status === 0, stdout: done.stdout, outputs, exported };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -148,6 +176,7 @@ export async function simulate(workflow: Workflow, situation: Situation): Promis
         group: job.concurrency ? fill(job.concurrency.group, inJob) : null,
         resolved: null,
         given: {},
+        env: {},
       };
       for (const step of job.steps) {
         const now = { ...inJob, steps };
@@ -156,9 +185,10 @@ export async function simulate(workflow: Workflow, situation: Situation): Promis
         let name = step.id ?? step.uses?.replace(/@.*/, "") ?? "run";
         let outputs: Record<string, string> = {};
         if (step.run) {
-          const done = bash(step.run, Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, fill(String(v), now)])));
+          const done = bash(step.run, { ...one.env, ...Object.fromEntries(Object.entries(step.env ?? {}).map(([k, v]) => [k, fill(String(v), now)])) });
           one.output += done.stdout;
           outputs = done.outputs;
+          Object.assign(one.env, done.exported);
           if (!done.ok) one.result = "failure";
         } else if (step.uses?.startsWith("4rtofl/Chusai@")) {
           name = given.command ?? "";

@@ -17,7 +17,7 @@ inputs:
     description: The App's slug, for the author of the merge commits and of its own reviews (`<slug>[bot]`).
     default: chusai
   anthropic-api-key:
-    description: Claude API key. Not needed with Workload Identity Federation.
+    description: Claude API key. Not needed with Workload Identity Federation. Additional keys can be passed in ANTHROPIC_API_KEY_* environment variables.
     default: ""
   anthropic-base-url:
     description: "Where Claude Code sends its API requests, for a gateway such as sigw (https://si.sigw.4rtofl.org/anthropic). Empty means the Claude API itself."

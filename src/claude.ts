@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { claudeAuthEnv, processEnv, untrustedEnv, type Env } from "./commands.ts";
+import { claudeAuthEnv, processEnv, untrustedEnv, type ApiKey, type Env } from "./commands.ts";
 
 export const CLAUDE_CODE_VERSION = "2.1.358";
 const AUDIENCE = "https://api.anthropic.com";
@@ -296,6 +296,57 @@ export async function runClaude(params: {
     child.on("close", () => finish(null));
     child.on("error", (error) => finish(`Claude Code を起動できませんでした: ${String(error)}`));
   });
+}
+
+// Failures that another API key can get past (quota/limit, auth, API errors), not budget/timeout limits or a missing
+// Claude executable.
+export function shouldRetryWithAnotherKey(run: ClaudeRun): boolean {
+  if (run.verdict || run.stoppedBy !== "failure") return false;
+  const error = run.error ?? "";
+  if (error.startsWith("Claude Code を起動できませんでした")) return false;
+  return /\b(401|402|403|429|529)\b|\[sigw\]|API Error|上限|usage limit|credit balance|rate[_ ]?limit|overloaded|authentication|invalid[_ ]?api[_ ]?key/i.test(
+    error,
+  );
+}
+
+// Runs Claude with each candidate key in order until one finishes or fails for a reason another key would not fix.
+export async function runClaudeWithKeys(params: {
+  keys: readonly ApiKey[];
+  run: (key: ApiKey | null) => Promise<ClaudeRun>;
+  reset?: () => Promise<void>;
+  log?: (message: string) => void;
+}): Promise<ClaudeRun> {
+  if (params.keys.length === 0) return params.run(null);
+  const log = params.log ?? console.log;
+  let totalCost = 0;
+  let hasCost = false;
+  let totalTurns = 0;
+  let hasTurns = false;
+  let totalDurationMs = 0;
+  for (let i = 0; i < params.keys.length; i++) {
+    const key = params.keys[i]!;
+    if (params.keys.length > 1) log(`[chusai] API key: ${key.name} (${i + 1}/${params.keys.length})`);
+    const attempt = await params.run(key);
+    totalDurationMs += attempt.durationMs;
+    if (attempt.costUsd !== null) {
+      totalCost += attempt.costUsd;
+      hasCost = true;
+    }
+    if (attempt.turns !== null) {
+      totalTurns += attempt.turns;
+      hasTurns = true;
+    }
+    const combined: ClaudeRun = {
+      ...attempt,
+      costUsd: hasCost ? totalCost : null,
+      turns: hasTurns ? totalTurns : null,
+      durationMs: totalDurationMs,
+    };
+    if (i === params.keys.length - 1 || !shouldRetryWithAnotherKey(attempt)) return combined;
+    log(`::warning::${key.name} failed (${(attempt.error ?? "").replaceAll("\n", " ")}); trying the next API key`);
+    await params.reset?.();
+  }
+  throw new Error("unreachable");
 }
 
 // Installs the pinned Claude Code on the runner and returns the path of its executable.
