@@ -133,7 +133,13 @@ WIF を使わないなら、`CHUSAI_ANTHROPIC_FEDERATION_RULE_ID` を登録せ�
 2. 「設定」で個人トークン（`sgu_…`）を発行する。sigw は、この個人トークンの持ち主が使ったものとして記録する
 3. シークレット `CHUSAI_ANTHROPIC_API_KEY` に `sgk_….sgu_…`（2 つを `.` でつないだ文字列）を入れ、呼び出し用のワークフローで `anthropic-base-url: https://si.sigw.4rtofl.org/anthropic` を渡す。WIF の Variables（`CHUSAI_ANTHROPIC_FEDERATION_RULE_ID`）は登録しない
 
-API キーは Claude Code にだけ渡し、Chusai が流す入れるコマンドと検証のコマンドには渡しません。ただし、Claude Code が流すコマンド（PR のテストなど）からは読めます。fork からの PR は、ラベル `chusai:run`（シークレットが渡る `pull_request_target` で動く）を付けても checkout の前に外すので、読めるのはリポジトリに書き込める人のコードだけです。
+複数の sigw キーを登録してランダムに使い分けることもできます。
+
+1. シークレットを `CHUSAI_ANTHROPIC_API_KEY_<任意の名前>`（例: `CHUSAI_ANTHROPIC_API_KEY_1`、`CHUSAI_ANTHROPIC_API_KEY_TOTOSUKI`）で登録する。既存の `CHUSAI_ANTHROPIC_API_KEY` もそのまま候補に入る
+2. 呼び出し用のワークフロー（`.github/workflows/chusai.yml`）の `secrets:` を `secrets: inherit` にする。`resolve.yml` は `CHUSAI_APP_ID`・`CHUSAI_APP_PRIVATE_KEY`・`CHUSAI_ANTHROPIC_API_KEY`・`CHUSAI_ANTHROPIC_API_KEY_*` だけを取り出し、ほかのシークレットは渡さない
+3. Chusai 本体は環境変数 `ANTHROPIC_API_KEY` と `ANTHROPIC_API_KEY_*` をすべて読み込み、実行ごとにランダムな順に並べ替えて使う。月の上限（429）や認証エラーなどの API エラーで失敗したら、マージを最初の衝突状態に戻し、残りのキーで順にやり直す
+
+API キーは選んだ 1 本だけを Claude Code に渡し、使わないほかのキーや Chusai が流す入れるコマンドと検証のコマンドには渡しません。ただし、Claude Code が流すコマンド（PR のテストなど）からは、その回に選んだ 1 本だけ読めます。fork からの PR は、ラベル `chusai:run`（シークレットが渡る `pull_request_target` で動く）を付けても checkout の前に外すので、読めるのはリポジトリに書き込める人のコードだけです。
 
 ### 4. 導入するリポジトリに置くもの
 

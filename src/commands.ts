@@ -1,8 +1,14 @@
 // Runs the repository's install and verify commands. They run the pull request's code, so they get an environment
 // without Chusai's credentials.
 import { spawn } from "node:child_process";
+import { randomInt } from "node:crypto";
 
 export type Env = Record<string, string | undefined>;
+
+export interface ApiKey {
+  name: string;
+  value: string;
+}
 
 // Credentials that must not reach code from the pull request or Claude's commands. NODE_AUTH_TOKEN stays: it is the
 // job's read-only token for private packages, which `npm ci` needs.
@@ -15,6 +21,7 @@ const SECRET_KEYS = [
   "ACTIONS_RUNTIME_TOKEN",
   "ACTIONS_RESULTS_URL",
   "ACTIONS_CACHE_URL",
+  "SECRETS_JSON",
 ];
 
 // How Claude Code reaches the Claude API: an API key (for sigw, `sgk_….sgu_…`), a base URL (sigw's), or Workload
@@ -29,9 +36,14 @@ export const CLAUDE_AUTH_KEYS = [
   "ANTHROPIC_WORKSPACE_ID",
 ];
 
+const API_KEY_ENV = /^ANTHROPIC_API_KEY(?:_.+)?$/;
+const EXTRA_SECRET_ENV = /^(?:ANTHROPIC_API_KEY_.+|CHUSAI_ANTHROPIC_API_KEY(?:_.+)?)$/;
+
 export function untrustedEnv(env: Env): Env {
   const copy: Env = { ...env };
-  for (const key of [...SECRET_KEYS, ...CLAUDE_AUTH_KEYS]) delete copy[key];
+  for (const key of Object.keys(copy)) {
+    if (SECRET_KEYS.includes(key) || CLAUDE_AUTH_KEYS.includes(key) || EXTRA_SECRET_ENV.test(key)) delete copy[key];
+  }
   return copy;
 }
 
@@ -39,6 +51,33 @@ export function untrustedEnv(env: Env): Env {
 // which Claude Code would take as set.
 export function claudeAuthEnv(env: Env): Env {
   return Object.fromEntries(CLAUDE_AUTH_KEYS.filter((key) => env[key]).map((key) => [key, env[key]]));
+}
+
+// All API keys configured via ANTHROPIC_API_KEY and ANTHROPIC_API_KEY_*, deduplicated by value so a duplicate secret
+// neither skews random selection nor gets tried twice.
+export function anthropicApiKeys(env: Env): ApiKey[] {
+  const names = Object.keys(env)
+    .filter((key) => API_KEY_ENV.test(key))
+    .sort((a, b) => (a === "ANTHROPIC_API_KEY" ? -1 : b === "ANTHROPIC_API_KEY" ? 1 : a.localeCompare(b)));
+  const seen = new Set<string>();
+  const keys: ApiKey[] = [];
+  for (const name of names) {
+    const value = env[name]?.trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    keys.push({ name, value });
+  }
+  return keys;
+}
+
+// Fisher-Yates with crypto.randomInt so every key has the same chance of being chosen first (and next on retry).
+export function shuffleApiKeys(keys: readonly ApiKey[], randomIndex: (max: number) => number = randomInt): ApiKey[] {
+  const copy = [...keys];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = randomIndex(i + 1);
+    [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+  }
+  return copy;
 }
 
 // Child processes take only set values: an undefined one would reach them as the string "undefined".

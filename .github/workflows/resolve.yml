@@ -39,7 +39,7 @@ on:
         type: string
         default: ""
       # A gateway in front of the Claude API, such as sigw (https://si.sigw.4rtofl.org/anthropic). Its key goes in the
-      # anthropic-api-key secret.
+      # anthropic-api-key secret, or in CHUSAI_ANTHROPIC_API_KEY_* secrets with `secrets: inherit`.
       anthropic-base-url:
         type: string
         default: ""
@@ -78,12 +78,20 @@ jobs:
       - id: secrets
         env:
           REPOSITORY: ${{ github.repository }}
-          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
           FEDERATION_RULE_ID: ${{ inputs.anthropic-federation-rule-id }}
-          APP_ID: ${{ secrets.app-id }}
-          APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+          APP_ID: ${{ secrets.app-id || secrets.CHUSAI_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.app-private-key || secrets.CHUSAI_APP_PRIVATE_KEY }}
         run: |
-          if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ] && { [ -n "$FEDERATION_RULE_ID" ] || [ -n "$ANTHROPIC_API_KEY" ]; }; then
+          HAS_API_KEY=$(node -e '
+            const s = JSON.parse(process.env.SECRETS_JSON || "{}");
+            const ok = Object.entries(s).some(([k, v]) =>
+              (k === "anthropic-api-key" || k === "CHUSAI_ANTHROPIC_API_KEY" || /^CHUSAI_ANTHROPIC_API_KEY_[A-Za-z0-9_]+$/.test(k)) &&
+              typeof v === "string" && v.trim() !== ""
+            );
+            process.stdout.write(ok ? "true" : "");
+          ')
+          if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ] && { [ -n "$FEDERATION_RULE_ID" ] || [ -n "$HAS_API_KEY" ]; }; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
             # Not from the event: a schedule's may not say which repository it is.
             echo "repository=${REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
@@ -94,8 +102,8 @@ jobs:
         if: steps.secrets.outputs.ok == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.app-id }}
-          private-key: ${{ secrets.app-private-key }}
+          app-id: ${{ secrets.app-id || secrets.CHUSAI_APP_ID }}
+          private-key: ${{ secrets.app-private-key || secrets.CHUSAI_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.secrets.outputs.repository }}
       - id: select
@@ -145,12 +153,20 @@ jobs:
     steps:
       - id: secrets
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
           FEDERATION_RULE_ID: ${{ inputs.anthropic-federation-rule-id }}
-          APP_ID: ${{ secrets.app-id }}
-          APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+          APP_ID: ${{ secrets.app-id || secrets.CHUSAI_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.app-private-key || secrets.CHUSAI_APP_PRIVATE_KEY }}
         run: |
-          if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ] && { [ -n "$FEDERATION_RULE_ID" ] || [ -n "$ANTHROPIC_API_KEY" ]; }; then
+          HAS_API_KEY=$(node -e '
+            const s = JSON.parse(process.env.SECRETS_JSON || "{}");
+            const ok = Object.entries(s).some(([k, v]) =>
+              (k === "anthropic-api-key" || k === "CHUSAI_ANTHROPIC_API_KEY" || /^CHUSAI_ANTHROPIC_API_KEY_[A-Za-z0-9_]+$/.test(k)) &&
+              typeof v === "string" && v.trim() !== ""
+            );
+            process.stdout.write(ok ? "true" : "");
+          ')
+          if [ -n "$APP_ID" ] && [ -n "$APP_PRIVATE_KEY" ] && { [ -n "$FEDERATION_RULE_ID" ] || [ -n "$HAS_API_KEY" ]; }; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::The credentials for Chusai are not available here (a pull request from a fork?); skipping."
@@ -176,8 +192,8 @@ jobs:
         if: steps.secrets.outputs.ok == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.app-id }}
-          private-key: ${{ secrets.app-private-key }}
+          app-id: ${{ secrets.app-id || secrets.CHUSAI_APP_ID }}
+          private-key: ${{ secrets.app-private-key || secrets.CHUSAI_APP_PRIVATE_KEY }}
           owner: ${{ steps.target.outputs.owner }}
           repositories: ${{ steps.target.outputs.name }}
       # Only for a pull request event or a call that names one: otherwise the job `select` has chosen this pull request already.
@@ -205,6 +221,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           token: ${{ steps.token.outputs.token }}
+      # Forward only CHUSAI_ANTHROPIC_API_KEY_* secrets as ANTHROPIC_API_KEY_* so unrelated secrets from `secrets: inherit`
+      # never reach the action or the pull request's commands.
+      - id: api-keys
+        if: steps.secrets.outputs.ok == 'true' && steps.select.outputs.targets != '[]' && inputs.anthropic-federation-rule-id == ''
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const secrets = JSON.parse(process.env.SECRETS_JSON || "{}");
+            const envFile = process.env.GITHUB_ENV;
+            for (const [k, v] of Object.entries(secrets)) {
+              const match = /^CHUSAI_ANTHROPIC_API_KEY_([A-Za-z0-9_]+)$/.exec(k);
+              if (!match || typeof v !== "string") continue;
+              const value = v.trim();
+              if (!value) continue;
+              for (const line of value.split(/\r?\n/)) {
+                if (line) console.log(`::add-mask::${line}`);
+              }
+              if (!envFile) continue;
+              const delim = `CHUSAI_EOF_${crypto.randomBytes(16).toString("hex")}`;
+              fs.appendFileSync(envFile, `ANTHROPIC_API_KEY_${match[1]}<<${delim}\n${value}\n${delim}\n`);
+            }
+          '
       - if: steps.secrets.outputs.ok == 'true' && steps.select.outputs.targets != '[]'
         uses: 4rtofl/Chusai@main
         with:
@@ -213,7 +254,7 @@ jobs:
           pr: ${{ matrix.pr }}
           github-token: ${{ steps.token.outputs.token }}
           app-slug: ${{ steps.token.outputs.app-slug }}
-          anthropic-api-key: ${{ secrets.anthropic-api-key }}
+          anthropic-api-key: ${{ secrets.anthropic-api-key || secrets.CHUSAI_ANTHROPIC_API_KEY }}
           anthropic-base-url: ${{ inputs.anthropic-base-url }}
           anthropic-federation-rule-id: ${{ inputs.anthropic-federation-rule-id }}
           anthropic-organization-id: ${{ inputs.anthropic-organization-id }}

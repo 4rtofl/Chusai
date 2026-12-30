@@ -186,3 +186,63 @@ test("select without a pull request runs on a push or a schedule only", async ()
   assert.equal(code, 1);
   assert.match(output, /workflow_dispatch/);
 });
+
+test("resolve retries with another ANTHROPIC_API_KEY_* after 429, resets partial edits, and hides the other keys", async () => {
+  fixture = conflicting();
+  const calls: Call[] = [];
+  const env = {
+    ...environment(await gitHub({ install: [], verify: ["true"], lockfile: null }, false, calls)),
+    ANTHROPIC_API_KEY_1: "sgk_first.sgu_1",
+    ANTHROPIC_API_KEY_2: "sgk_second.sgu_2",
+  };
+  const seenKeys = path.join(fixture.root, "seen-keys");
+  const leaked = path.join(fixture.root, "leaked");
+  const file = path.join(fixture.root, "bin", "claude");
+  mkdirSync(path.dirname(file), { recursive: true });
+  const okResult = JSON.stringify({ type: "result", subtype: "success", structured_output: verdict(), total_cost_usd: 0.5, num_turns: 2 });
+  const limitResult = JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    result: "API Error: Request rejected (429) · [sigw] sigw キーの今月の上限額に達しました",
+    total_cost_usd: 0,
+    num_turns: 0,
+  });
+  // Fail on the first key after dirtying a.txt and adding an untracked file; succeed on the second key only if the
+  // working tree was restored to the original conflict markers and no sibling ANTHROPIC_API_KEY_* leaked.
+  writeFileSync(
+    file,
+    `#!/bin/bash
+cat > /dev/null
+env | grep '^ANTHROPIC_API_KEY_' >> "${leaked}" || true
+echo "$ANTHROPIC_API_KEY" >> "${seenKeys}"
+if [ "$(wc -l < "${seenKeys}")" -eq 1 ]; then
+  printf 'dirty partial edit\\n' > a.txt
+  printf 'leftover\\n' > stray.txt
+  cat <<'EOF'
+${limitResult}
+EOF
+  exit 0
+fi
+if [ -e stray.txt ] || ! grep -q '<<<<<<<' a.txt; then
+  echo "working tree was not reset before retry" >&2
+  exit 1
+fi
+printf 'one from main\\none from feat\\n' > a.txt
+git add a.txt
+cat <<'EOF'
+${okResult}
+EOF
+`,
+    { mode: 0o755 },
+  );
+
+  const { code, output } = await run(["resolve", "--repo", TARGET, "--pr", "5", "--workspace", fixture.work, "--claude", file], env);
+
+  assert.equal(code, 0, output);
+  const used = readFileSync(seenKeys, "utf8").trim().split("\n");
+  assert.equal(used.length, 2);
+  assert.deepEqual([...used].sort(), ["sgk_first.sgu_1", "sgk_second.sgu_2"]);
+  assert.equal(readFileSync(leaked, "utf8").trim(), "", "other ANTHROPIC_API_KEY_* must not reach Claude Code");
+  assert.equal(git(fixture.remote, "show", "feat:a.txt"), "one from main\none from feat");
+});

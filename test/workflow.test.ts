@@ -58,7 +58,7 @@ test("8: a pull request event selects and resolves in one job", async () => {
   for (const action of ["opened", "reopened", "synchronize", "ready_for_review"]) {
     const ran = await simulate(workflow, onPull(action, pull(7)));
     assert.deepEqual(ran.map((job) => job.name), ["resolve (7)"], action);
-    assert.deepEqual(ran[0]?.steps, ["secrets", "target", "token", "select", CHECKOUT, "resolve"], action);
+    assert.deepEqual(ran[0]?.steps, ["secrets", "target", "token", "select", CHECKOUT, "api-keys", "resolve"], action);
     assert.equal(ran[0]?.resolved, 7);
     assert.equal(ran[0]?.group, "chusai-o/r-7");
   }
@@ -114,7 +114,7 @@ test("8: a push to the default branch selects the open pull requests and resolve
   assert.deepEqual(ran.map((job) => job.group), [null, "chusai-o/r-7", "chusai-o/r-9"]);
   assert.ok(!ran[0]?.steps.includes(CHECKOUT));
   // The pull request is not selected again: its job goes straight on.
-  assert.deepEqual(ran[1]?.steps.slice(-3), ["token", CHECKOUT, "resolve"]);
+  assert.deepEqual(ran[1]?.steps.slice(-4), ["token", CHECKOUT, "api-keys", "resolve"]);
   assert.ok(!ran[1]?.steps.includes("select"));
 
   // Everything is about the repository that called.
@@ -192,7 +192,7 @@ test("7: a call that names a repository and a pull request works on that one, wh
     const ran = await simulate(workflow, onCall(event, inputs, payload));
     assert.deepEqual(ran.map((job) => [job.name, job.result, job.resolved]), [["resolve (42)", "success", 42]], event);
     const { given, steps, group } = ran[0]!;
-    assert.deepEqual(steps, ["secrets", "target", "token", "select", CHECKOUT, "resolve"], event);
+    assert.deepEqual(steps, ["secrets", "target", "token", "select", CHECKOUT, "api-keys", "resolve"], event);
     assert.equal(given.token?.owner, "p");
     assert.equal(given.token?.repositories, "other.repo");
     assert.equal(given.select?.repository, "p/other.repo");
@@ -246,4 +246,47 @@ test("without the credentials a run leaves a notice and succeeds", async () => {
       assert.match(ran[0]?.output ?? "", /^::notice::The credentials for Chusai are not available here/);
     }
   }
+});
+
+test("inherited CHUSAI_ANTHROPIC_API_KEY_* secrets are forwarded as ANTHROPIC_API_KEY_* without unrelated secrets", async () => {
+  const secrets = {
+    CHUSAI_APP_ID: "42",
+    CHUSAI_APP_PRIVATE_KEY: "pem",
+    CHUSAI_ANTHROPIC_API_KEY: "sgk_0.sgu_0",
+    CHUSAI_ANTHROPIC_API_KEY_1: "sgk_1.sgu_1",
+    CHUSAI_ANTHROPIC_API_KEY_TOTOSUKI: "sgk_2.sgu_2",
+    UNRELATED_TOKEN: "must-not-leak",
+  };
+  for (const situation of [onPull("opened", pull(7), { secrets }), onPush([pull(7)], secrets)]) {
+    const ran = await simulate(workflow, situation);
+    const resolveJob = ran.find((job) => job.name === "resolve (7)");
+    assert.equal(resolveJob?.result, "success");
+    assert.equal(resolveJob?.given.token?.["app-id"], "42");
+    assert.equal(resolveJob?.given.resolve?.["anthropic-api-key"], "sgk_0.sgu_0");
+    assert.deepEqual(resolveJob?.env, {
+      ANTHROPIC_API_KEY_1: "sgk_1.sgu_1",
+      ANTHROPIC_API_KEY_TOTOSUKI: "sgk_2.sgu_2",
+    });
+    assert.match(resolveJob?.output ?? "", /::add-mask::sgk_1\.sgu_1/);
+    assert.match(resolveJob?.output ?? "", /::add-mask::sgk_2\.sgu_2/);
+    assert.doesNotMatch(resolveJob?.output ?? "", /must-not-leak/);
+  }
+
+  // Named keys alone (without CHUSAI_ANTHROPIC_API_KEY) also satisfy the credentials check.
+  const namedOnly = {
+    CHUSAI_APP_ID: "42",
+    CHUSAI_APP_PRIVATE_KEY: "pem",
+    CHUSAI_ANTHROPIC_API_KEY_A: "sgk_a.sgu_a",
+  };
+  const ranNamedOnly = await simulate(workflow, onPull("opened", pull(7), { secrets: namedOnly }));
+  assert.equal(ranNamedOnly[0]?.resolved, 7);
+  assert.deepEqual(ranNamedOnly[0]?.env, { ANTHROPIC_API_KEY_A: "sgk_a.sgu_a" });
+
+  // With WIF configured, api-keys is skipped so no API key is exported.
+  const ranWif = await simulate(workflow, {
+    ...onPull("opened", pull(7), { secrets }),
+    inputs: { "anthropic-federation-rule-id": "fdrl_123" },
+  });
+  assert.ok(!ranWif[0]?.steps.includes("api-keys"));
+  assert.deepEqual(ranWif[0]?.env, {});
 });

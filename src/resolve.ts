@@ -25,7 +25,8 @@ export interface ResolveParams {
   runUrl: string | null;
   // The App's bot account: it signs the commits, and wrote the reviews that are Chusai's own.
   author: { name: string; email: string };
-  claude: (prompt: string, commands: string[]) => Promise<ClaudeRun>;
+  // `reset` restores the working tree to the fresh conflicted merge before trying another API key.
+  claude: (prompt: string, commands: string[], reset: () => Promise<void>) => Promise<ClaudeRun>;
   echo?: boolean;
 }
 
@@ -121,7 +122,13 @@ export async function resolvePull(params: ResolveParams): Promise<ResolveResult>
       files: conflicted,
       config,
     });
-    report.claude = await params.claude(prompt, commands).catch(
+    const resetMerge = async (): Promise<void> => {
+      await git.abortMerge();
+      await git.raw(["reset", "--hard", headSha]);
+      await git.raw(["clean", "-fd"]);
+      await git.merge(`refs/remotes/origin/${defaultBranch}`, params.author);
+    };
+    report.claude = await params.claude(prompt, commands, resetMerge).catch(
       (error: unknown): ClaudeRun => ({
         verdict: null,
         error: `Claude Code を起動できませんでした: ${error instanceof Error ? error.message : String(error)}`,
